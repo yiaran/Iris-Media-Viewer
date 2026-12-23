@@ -1,0 +1,444 @@
+#include "core/AppConfig.h"
+#include "core/AppVersion.h"
+#include "core/FileOperations.h"
+#include "core/FolderScanner.h"
+#include "core/MediaTypes.h"
+#include "core/UpdateChecker.h"
+#include "image/EditCommands.h"
+#include "image/ImageCache.h"
+#include "image/ImageLoader.h"
+#include "image/ImageMetadata.h"
+#include "image/ImageProcessor.h"
+#include "image/WicImageDecoder.h"
+
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QImage>
+#include <QPainter>
+#include <QTemporaryDir>
+#include <QtTest>
+#include <memory>
+
+using namespace iris;
+
+class IrisCoreAndImageTest : public QObject {
+    Q_OBJECT
+
+private:
+    static QImage makeTestPhoto(int w, int h) {
+        QImage img(w, h, QImage::Format_ARGB32_Premultiplied);
+        img.fill(QColor(40, 80, 140));
+        QPainter p(&img);
+        p.fillRect(0, 0, w / 2, h / 2, QColor(220, 90, 60));
+        p.fillRect(w / 2, h / 2, w / 2, h / 2, QColor(70, 190, 120));
+        p.end();
+        return img;
+    }
+
+private slots:
+    void testMediaTypeDetectionAndFormatting() {
+        QCOMPARE(MediaTypes::detectKind("photo.JPG"), MediaKind::Image);
+        QCOMPARE(MediaTypes::detectKind("photo.heic"), MediaKind::Image);
+        QCOMPARE(MediaTypes::detectKind("photo.avif"), MediaKind::Image);
+        QCOMPARE(MediaTypes::detectKind("vector.SVG"), MediaKind::VectorImage);
+        QCOMPARE(MediaTypes::detectKind("anim.gif"), MediaKind::AnimatedImage);
+        QCOMPARE(MediaTypes::detectKind("clip.mp4"), MediaKind::Video);
+        QCOMPARE(MediaTypes::detectKind("movie.mkv"), MediaKind::Video);
+        QCOMPARE(MediaTypes::detectKind("song.flac"), MediaKind::Audio);
+        QCOMPARE(MediaTypes::detectKind("readme.txt"), MediaKind::Unknown);
+
+        QCOMPARE(MediaTypes::formatDurationMs(65000), QStringLiteral("01:05"));
+        QCOMPARE(MediaTypes::formatDurationMs(3661000), QStringLiteral("1:01:01"));
+        QCOMPARE(MediaTypes::formatFileSize(512), QStringLiteral("512 B"));
+        QCOMPARE(MediaTypes::formatFileSize(2048), QStringLiteral("2.0 KB"));
+    }
+
+    void testNaturalFolderSorting() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QStringList names = {"img10.png", "img2.png", "img1.png", "clip.mp4", "song.mp3", "notes.txt"};
+        for (const QString& n : names) {
+            QFile f(dir.filePath(n));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("stub");
+        }
+
+        const auto entries = FolderScanner::scanDirectorySync(dir.path());
+        QCOMPARE(entries.size(), 5); // excludes notes.txt
+
+        QStringList imgOrder;
+        for (const auto& e : entries) {
+            if (MediaTypes::isImageKind(e.kind)) {
+                imgOrder << e.fileName;
+            }
+        }
+        QCOMPARE(imgOrder, QStringList({"img1.png", "img2.png", "img10.png"}));
+    }
+
+    void testAppConfigAndPlaybackHistoryPersistence() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        auto& cfg = AppConfig::instance();
+        cfg.setStorageDirectory(dir.path());
+        cfg.setThemeMode(ThemeMode::Light);
+        cfg.setRenderEngineMode(RenderEngineMode::CpuSoftware);
+        cfg.setWheelActionMode(WheelActionMode::Navigate);
+        cfg.setCacheBudgetMB(512);
+        cfg.save();
+
+        // Mutate in memory then reload from disk
+        cfg.setThemeMode(ThemeMode::Dark);
+        cfg.setCacheBudgetMB(128);
+        cfg.load();
+
+        QCOMPARE(cfg.themeMode(), ThemeMode::Light);
+        QCOMPARE(cfg.renderEngineMode(), RenderEngineMode::CpuSoftware);
+        QCOMPARE(cfg.wheelActionMode(), WheelActionMode::Navigate);
+        QCOMPARE(cfg.cacheBudgetMB(), 512);
+
+        const QString fakeVideo = dir.filePath("movie.mp4");
+        cfg.savePlaybackPosition(fakeVideo, 45000, 120000);
+        QCOMPARE(cfg.playbackPosition(fakeVideo), 45000);
+
+        // Near end should auto-clear resume marker
+        cfg.savePlaybackPosition(fakeVideo, 119000, 120000);
+        QCOMPARE(cfg.playbackPosition(fakeVideo), 0);
+    }
+
+    void testImageProcessorAndEditDocumentUndoRedo() {
+        QImage src = makeTestPhoto(400, 300);
+
+        EditDocument doc;
+        doc.load(src, QStringLiteral("dummy.png"));
+        QVERIFY(!doc.isDirty());
+
+        // Crop
+        doc.applyCrop(QRect(50, 50, 200, 150));
+        QCOMPARE(doc.baseImage().size(), QSize(200, 150));
+        QVERIFY(doc.isDirty());
+
+        // Rotate 90 CW
+        doc.applyRotate90(true);
+        QCOMPARE(doc.baseImage().size(), QSize(150, 200));
+
+        // Flip & Resize
+        doc.applyFlip(true, false);
+        doc.applyResize(QSize(300, 400));
+        QCOMPARE(doc.baseImage().size(), QSize(300, 400));
+
+        // Live color adjustment -> commit
+        ColorAdjustments adj;
+        adj.brightness = 0.25f;
+        adj.grayscale = true;
+        doc.setLiveColor(adj);
+        const QImage preview = doc.composedImage();
+        const QColor px = preview.pixelColor(10, 10);
+        QCOMPARE(px.red(), px.green());
+        QCOMPARE(px.green(), px.blue());
+        doc.commitLiveColor();
+        QVERIFY(doc.liveColor().isIdentity());
+
+        // Mosaic + Rectangle annotation
+        AnnotationItem mosaic;
+        mosaic.type = AnnotationType::Mosaic;
+        mosaic.rect = QRectF(10, 10, 80, 80);
+        mosaic.mosaicBlockSize = 16;
+        doc.applyAnnotation(mosaic);
+
+        AnnotationItem rectAnnot;
+        rectAnnot.type = AnnotationType::Rectangle;
+        rectAnnot.rect = QRectF(20, 20, 100, 100);
+        rectAnnot.color = Qt::red;
+        rectAnnot.strokeWidth = 4;
+        doc.applyAnnotation(rectAnnot);
+
+        // Undo everything back to original 400x300
+        while (doc.undoStack()->canUndo()) {
+            doc.undoStack()->undo();
+        }
+        QCOMPARE(doc.baseImage().size(), QSize(400, 300));
+        QVERIFY(!doc.isDirty());
+
+        // Redo back to 300x400
+        while (doc.undoStack()->canRedo()) {
+            doc.undoStack()->redo();
+        }
+        QCOMPARE(doc.baseImage().size(), QSize(300, 400));
+        QVERIFY(doc.isDirty());
+    }
+
+    void testSaveLoadWicAndLruCacheBenchmark() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QImage img4k = makeTestPhoto(3840, 2160);
+        const QString jpgPath = dir.filePath("bench_4k.jpg");
+        const QString pngPath = dir.filePath("bench_4k.png");
+        const QString tiffPath = dir.filePath("bench_small.tiff");
+
+        QString err;
+        QVERIFY2(ImageProcessor::saveImage(img4k, jpgPath, "jpg", 92, &err), qPrintable(err));
+        QVERIFY2(ImageProcessor::saveImage(img4k, pngPath, "png", 92, &err), qPrintable(err));
+        QVERIFY2(ImageProcessor::saveImage(makeTestPhoto(640, 480), tiffPath, "tiff", 92, &err), qPrintable(err));
+
+        // Verify Qt JPEG decode speed on 4K
+        const LoadedImage loadedJpg = ImageLoader::load(jpgPath);
+        QVERIFY2(loadedJpg.ok, qPrintable(loadedJpg.errorMessage));
+        QCOMPARE(loadedJpg.image.size(), QSize(3840, 2160));
+        qInfo() << "[BENCH] 4K JPEG decode:" << loadedJpg.decodeTimeMs << "ms via" << loadedJpg.decoderUsed;
+
+        // Verify WIC TIFF decode & metadata
+        const LoadedImage loadedTiff = ImageLoader::load(tiffPath);
+        QVERIFY2(loadedTiff.ok, qPrintable(loadedTiff.errorMessage));
+        QCOMPARE(loadedTiff.image.size(), QSize(640, 480));
+        qInfo() << "[BENCH] TIFF decode:" << loadedTiff.decodeTimeMs << "ms via" << loadedTiff.decoderUsed;
+
+        const ImageMetadata meta = ImageMetadataReader::read(jpgPath, loadedJpg.originalSize);
+        QCOMPARE(meta.dimensions, QSize(3840, 2160));
+
+        // Benchmark multi-core CPU 4K color adjustment
+        ColorAdjustments adj;
+        adj.brightness = 0.15f;
+        adj.contrast = 0.20f;
+        adj.saturation = 0.30f;
+        adj.temperature = 0.25f;
+        QElapsedTimer tColor;
+        tColor.start();
+        const QImage graded = ImageProcessor::applyColorAdjustments(loadedJpg.image, adj);
+        qInfo() << "[BENCH] 4K multi-core CPU color grading:" << tColor.elapsed() << "ms";
+        QCOMPARE(graded.size(), QSize(3840, 2160));
+
+        // Verify byte-budgeted LRU cache eviction
+        ImageCache cache;
+        cache.setMemoryBudgetMB(64); // 4K ARGB32 image is ~33 MB -> holds at most 1-2 images
+        LoadedImage a = loadedJpg;
+        a.filePath = dir.filePath("a.jpg");
+        LoadedImage b = loadedJpg;
+        b.filePath = dir.filePath("b.jpg");
+        LoadedImage c = loadedJpg;
+        c.filePath = dir.filePath("c.jpg");
+
+        cache.put(a.filePath, a);
+        cache.put(b.filePath, b);
+        cache.put(c.filePath, c);
+        QVERIFY(cache.currentBytesUsed() <= 64LL * 1024 * 1024);
+        QVERIFY(cache.get(c.filePath).has_value());
+        QVERIFY(!cache.get(a.filePath).has_value()); // LRU victim evicted!
+    }
+
+    void testFileOperationsRenameValidationAndCaseOnly() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        const QString origPath = dir.filePath(QStringLiteral("SamplePhoto.PNG"));
+        QFile f(origPath);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("data");
+        f.close();
+
+        QString outPath, err;
+        // Reject Windows illegal filename characters
+        QVERIFY(!FileOperations::renameFile(origPath, QStringLiteral("bad:name.png"), &outPath, &err));
+        QVERIFY(!FileOperations::renameFile(origPath, QStringLiteral("bad*name.png"), &outPath, &err));
+        QVERIFY(!FileOperations::renameFile(origPath, QStringLiteral("sub/name.png"), &outPath, &err));
+        QVERIFY(!FileOperations::renameFile(origPath, QStringLiteral(".."), &outPath, &err));
+
+        // Case-only rename must succeed and preserve target casing
+        QVERIFY2(FileOperations::renameFile(origPath, QStringLiteral("samplephoto.png"), &outPath, &err),
+                 qPrintable(err));
+        QCOMPARE(QFileInfo(outPath).fileName(), QStringLiteral("samplephoto.png"));
+        QVERIFY(QFileInfo::exists(outPath));
+    }
+
+    void testEditDocumentUndoBudgetAndDraftProtection() {
+        // 1. Video snapshot draft must be dirty immediately so accidental navigation prompts user
+        EditDocument draftDoc;
+        draftDoc.load(makeTestPhoto(320, 240), QString(), true);
+        QVERIFY(draftDoc.isUnsavedDraft());
+        QVERIFY(draftDoc.isDirty());
+        draftDoc.markSavedClean();
+        QVERIFY(!draftDoc.isUnsavedDraft());
+        QVERIFY(!draftDoc.isDirty());
+
+        // 2. Memory-capped Undo limit scales down automatically on 4K images (~33 MB/frame)
+        EditDocument bigDoc;
+        bigDoc.setUndoMemoryBudgetMB(128);
+        bigDoc.load(makeTestPhoto(3840, 2160), QStringLiteral("big.png"));
+        QVERIFY(bigDoc.currentUndoLimit() >= 3);
+        QVERIFY(bigDoc.currentUndoLimit() <= 5);
+        for (int i = 0; i < 8; ++i) {
+            bigDoc.applyFlip(true, false);
+        }
+        QVERIFY(bigDoc.undoStack()->count() <= bigDoc.currentUndoLimit());
+
+        // 3. Freezing an animated frame preserves sourcePath
+        EditDocument animDoc;
+        animDoc.load(makeTestPhoto(200, 150), QStringLiteral("clip.gif"));
+        animDoc.replaceBaseImagePreservingSource(makeTestPhoto(200, 150));
+        QCOMPARE(animDoc.sourcePath(), QStringLiteral("clip.gif"));
+        QVERIFY(!animDoc.isDirty());
+    }
+
+    void testMosaicStrokeGridAlignment() {
+        QImage img = makeTestPhoto(256, 256);
+        QVector<QPointF> pts;
+        for (int x = 32; x <= 128; x += 2) {
+            pts.append(QPointF(x, 64));
+        }
+        ImageProcessor::applyMosaicStroke(img, pts, 20, 16);
+        // Pixels inside the same 16x16 cell (e.g. [48..63, 48..63]) must have identical uniform color
+        const QColor c0 = img.pixelColor(48, 48);
+        QCOMPARE(img.pixelColor(55, 55), c0);
+        QCOMPARE(img.pixelColor(63, 63), c0);
+    }
+
+    void testAsyncCancellationAndDirectionPreload() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        QVector<MediaEntry> entries;
+        for (int i = 0; i < 5; ++i) {
+            const QString p = dir.filePath(QStringLiteral("frame_%1.png").arg(i));
+            QVERIFY(ImageProcessor::saveImage(makeTestPhoto(320, 240), p, QStringLiteral("png")));
+            entries.append(FolderScanner::makeEntry(p));
+        }
+
+        // Direction-aware backward preload and clean teardown under active worker tasks
+        {
+            ImageCache cache;
+            QVector<quint64> receivedTokens;
+            QObject::connect(&cache, &ImageCache::imageReady,
+                             [&](const QString&, const LoadedImage&, quint64 tok) {
+                                 receivedTokens.append(tok);
+                             });
+
+            cache.requestImage(entries[0].filePath, 1);
+            cache.requestImage(entries[1].filePath, 2);
+            cache.requestImage(entries[2].filePath, 3);
+            QTRY_VERIFY_WITH_TIMEOUT(receivedTokens.contains(3), 5000);
+            QVERIFY(!receivedTokens.isEmpty());
+            QCOMPARE(receivedTokens.last(), quint64(3));
+
+            cache.preloadNeighbors(entries, 3, 2, -1); // Backward preload prioritizes index 2, 1
+            QTRY_VERIFY_WITH_TIMEOUT(cache.get(entries[1].filePath).has_value(), 5000);
+        }
+
+        // Safe destruction of FolderScanner while async scan is in-flight
+        {
+            auto scanner = std::make_unique<FolderScanner>();
+            scanner->scanAsync(dir.path(), entries[0].filePath);
+            scanner.reset();
+        }
+        QTest::qWait(80);
+    }
+
+    void testProgressiveHugeImageAndZeroCopyRgb32() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // 5K photo (5120x2880 > 4K threshold) to verify two-stage progressive fast preview
+        const QString hugeJpg = dir.filePath("huge_5k.jpg");
+        QString err;
+        QVERIFY2(ImageProcessor::saveImage(makeTestPhoto(5120, 2880), hugeJpg, QStringLiteral("jpg"), 90, &err),
+                 qPrintable(err));
+
+        const LoadedImage stage1 = ImageLoader::loadFastFirstStage(hugeJpg, 2048);
+        QVERIFY2(stage1.ok, qPrintable(stage1.errorMessage));
+        QVERIFY(stage1.isProgressivePreview);
+        QVERIFY(stage1.needsStage2Upgrade());
+        QCOMPARE(stage1.originalSize, QSize(5120, 2880));
+        QVERIFY(stage1.image.width() <= 2048);
+        // Opaque JPEG must stay zero-copy Format_RGB32 (no needless ARGB32_Premultiplied copy!)
+        QCOMPARE(stage1.image.format(), QImage::Format_RGB32);
+
+        const LoadedImage stage2 = ImageLoader::load(hugeJpg);
+        QVERIFY2(stage2.ok, qPrintable(stage2.errorMessage));
+        QVERIFY(!stage2.isProgressivePreview);
+        QCOMPARE(stage2.image.size(), QSize(5120, 2880));
+        QCOMPARE(stage2.image.format(), QImage::Format_RGB32);
+
+        qInfo() << "[BENCH] 5K JPEG Stage1 preview:" << stage1.decodeTimeMs
+                << "ms vs Stage2 full:" << stage2.decodeTimeMs << "ms";
+
+        // Verify resident config flags persist cleanly
+        auto& cfg = AppConfig::instance();
+        cfg.setStorageDirectory(dir.path());
+        cfg.setKeepResidentInBackground(false);
+        cfg.setAutoStartInBackground(true);
+        cfg.setMultiWindowOnOpen(false);
+        cfg.save();
+
+        cfg.setKeepResidentInBackground(true);
+        cfg.setAutoStartInBackground(false);
+        cfg.setMultiWindowOnOpen(true);
+        cfg.load();
+
+        QCOMPARE(cfg.keepResidentInBackground(), false);
+        QCOMPARE(cfg.autoStartInBackground(), true);
+        QCOMPARE(cfg.multiWindowOnOpen(), false);
+    }
+
+    void testSemVerAndGithubReleaseParser() {
+        // SemVer comparison edge cases
+        QCOMPARE(appinfo::compareSemVer("v1.1.0", "1.0.0"), 1);
+        QCOMPARE(appinfo::compareSemVer("v1.10.0", "v1.2.9"), 1);
+        QCOMPARE(appinfo::compareSemVer("1.0.0", "v1.0.0"), 0);
+        QCOMPARE(appinfo::compareSemVer("1.2.0-beta.1", "1.2.0"), -1);
+        QCOMPARE(appinfo::compareSemVer("0.9.5", "1.0.0"), -1);
+
+        QVERIFY(!appinfo::isRepoSlugConfigured("your-username/Iris-Media-Viewer"));
+        QVERIFY(!appinfo::isRepoSlugConfigured("invalid-slug"));
+        QVERIFY(appinfo::isRepoSlugConfigured("alice/Iris-Media-Viewer"));
+
+        // Offline GitHub /releases/latest JSON parsing + asset ranking (prefers Windows portable .zip)
+        const QByteArray sampleJson =
+            "{"
+            "\"tag_name\":\"v1.2.0\","
+            "\"name\":\"Iris v1.2.0\","
+            "\"body\":\"- Update checker\\n- Faster cold start\","
+            "\"html_url\":\"https://github.com/alice/Iris-Media-Viewer/releases/tag/v1.2.0\","
+            "\"published_at\":\"2026-12-23T12:00:00Z\","
+            "\"assets\":["
+                "{\"name\":\"checksums.txt\",\"size\":128,"
+                "\"browser_download_url\":\"https://github.com/alice/Iris-Media-Viewer/releases/download/v1.2.0/checksums.txt\"},"
+                "{\"name\":\"Iris_Portable_v1.2.0_win64.zip\",\"size\":58900000,"
+                "\"browser_download_url\":\"https://github.com/alice/Iris-Media-Viewer/releases/download/v1.2.0/Iris_Portable_v1.2.0_win64.zip\"}"
+            "]"
+            "}";
+
+        ReleaseInfo info;
+        QString err;
+        QVERIFY2(UpdateChecker::parseLatestReleaseJson(sampleJson, info, &err), qPrintable(err));
+        QCOMPARE(info.tagName, QStringLiteral("v1.2.0"));
+        QCOMPARE(info.version, QStringLiteral("1.2.0"));
+        QCOMPARE(info.assetName, QStringLiteral("Iris_Portable_v1.2.0_win64.zip"));
+        QCOMPARE(info.assetSizeBytes, qint64(58900000));
+        QVERIFY(info.htmlUrl.endsWith(QStringLiteral("/tag/v1.2.0")));
+
+        // Verify auto-check defaults to OFF and persists cleanly
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        auto& cfg = AppConfig::instance();
+        cfg.setStorageDirectory(dir.path());
+        cfg.load();
+        QCOMPARE(cfg.autoCheckUpdates(), false);
+        cfg.setAutoCheckUpdates(true);
+        cfg.setSkippedUpdateVersion("1.2.0");
+        cfg.setUpdateRepoSlug("alice/Iris-Media-Viewer");
+        cfg.save();
+
+        cfg.setAutoCheckUpdates(false);
+        cfg.setSkippedUpdateVersion("");
+        cfg.setUpdateRepoSlug("");
+        cfg.load();
+        QCOMPARE(cfg.autoCheckUpdates(), true);
+        QCOMPARE(cfg.skippedUpdateVersion(), QStringLiteral("1.2.0"));
+        QCOMPARE(cfg.updateRepoSlug(), QStringLiteral("alice/Iris-Media-Viewer"));
+    }
+};
+
+QTEST_MAIN(IrisCoreAndImageTest)
+#include "test_core_and_image.moc"

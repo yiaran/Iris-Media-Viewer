@@ -1,0 +1,386 @@
+#include "image/CpuImageCanvas.h"
+
+#include <QCoreApplication>
+#include <QKeyEvent>
+#include <QMetaObject>
+#include <QPainter>
+#include <QPointer>
+#include <QThreadPool>
+#include <algorithm>
+#include <cmath>
+
+namespace iris {
+
+namespace {
+constexpr int kLivePreviewMaxDim = 1440;
+constexpr int kMaxSettledCacheDim = 3840;
+constexpr qint64 kAsyncSettlePixelThreshold = 1920LL * 1080LL;
+
+// Fast 2x2 box-filter half-resolution downsampler (~2-3 ms on 4K images in Release)
+QImage downsampleHalfBox(const QImage& src) {
+    if (src.isNull() || src.width() < 2 || src.height() < 2) {
+        return src;
+    }
+    const QImage in = (src.format() == QImage::Format_ARGB32_Premultiplied ||
+                       src.format() == QImage::Format_ARGB32 ||
+                       src.format() == QImage::Format_RGB32)
+        ? src
+        : src.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+
+    const int dstW = std::max(1, in.width() / 2);
+    const int dstH = std::max(1, in.height() / 2);
+    QImage out(dstW, dstH, in.format());
+    if (out.isNull()) {
+        return src;
+    }
+
+    for (int y = 0; y < dstH; ++y) {
+        const QRgb* row0 = reinterpret_cast<const QRgb*>(in.constScanLine(y * 2));
+        const QRgb* row1 = reinterpret_cast<const QRgb*>(in.constScanLine(y * 2 + 1));
+        QRgb* dst = reinterpret_cast<QRgb*>(out.scanLine(y));
+        for (int x = 0; x < dstW; ++x) {
+            const int sx = x * 2;
+            const QRgb p00 = row0[sx];
+            const QRgb p10 = row0[sx + 1];
+            const QRgb p01 = row1[sx];
+            const QRgb p11 = row1[sx + 1];
+
+            const unsigned int a = (qAlpha(p00) + qAlpha(p10) + qAlpha(p01) + qAlpha(p11) + 2u) >> 2;
+            const unsigned int r = (qRed(p00) + qRed(p10) + qRed(p01) + qRed(p11) + 2u) >> 2;
+            const unsigned int g = (qGreen(p00) + qGreen(p10) + qGreen(p01) + qGreen(p11) + 2u) >> 2;
+            const unsigned int b = (qBlue(p00) + qBlue(p10) + qBlue(p01) + qBlue(p11) + 2u) >> 2;
+            dst[x] = qRgba(static_cast<int>(r), static_cast<int>(g), static_cast<int>(b), static_cast<int>(a));
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+CpuImageCanvas::CpuImageCanvas(CanvasInteraction* interaction, QWidget* parent)
+    : QWidget(parent)
+    , m_interaction(interaction) {
+    setMouseTracking(true);
+    setFocusPolicy(Qt::StrongFocus);
+    setAttribute(Qt::WA_OpaquePaintEvent, true);
+
+    m_fullResDebounce.setSingleShot(true);
+    m_fullResDebounce.setInterval(120);
+    connect(&m_fullResDebounce, &QTimer::timeout, this, [this]() {
+        updateAdjustedImages(true);
+        update();
+    });
+}
+
+CpuImageCanvas::~CpuImageCanvas() {
+    m_alive->store(false, std::memory_order_release);
+    m_settledGen->fetch_add(1, std::memory_order_relaxed);
+}
+
+void CpuImageCanvas::invalidateRenderCaches() {
+    m_settledGen->fetch_add(1, std::memory_order_relaxed);
+    m_mipSourceKey = 0;
+    m_mipHalf = QImage();
+    m_mipQuarter = QImage();
+    m_settledSourceKey = 0;
+    m_settledPhysSize = QSize();
+    m_settledCache = QImage();
+    m_pendingSettledKey = 0;
+    m_pendingSettledSize = QSize();
+}
+
+const QImage* CpuImageCanvas::selectMipSource(const QImage* base, int physDstW, int physDstH) {
+    if (!base || base->isNull()) {
+        return base;
+    }
+    const qint64 key = base->cacheKey();
+    if (m_mipSourceKey != key) {
+        m_mipSourceKey = key;
+        m_mipHalf = QImage();
+        m_mipQuarter = QImage();
+    }
+
+    const int srcW = base->width();
+    const int srcH = base->height();
+    if (std::max(srcW, srcH) <= 1280) {
+        return base;
+    }
+
+    if (physDstW <= srcW / 2 && physDstH <= srcH / 2) {
+        if (m_mipHalf.isNull()) {
+            m_mipHalf = downsampleHalfBox(*base);
+        }
+        if (std::max(srcW, srcH) > 2400 && physDstW <= srcW / 4 && physDstH <= srcH / 4) {
+            if (m_mipQuarter.isNull()) {
+                m_mipQuarter = downsampleHalfBox(m_mipHalf);
+            }
+            if (!m_mipQuarter.isNull()) {
+                return &m_mipQuarter;
+            }
+        }
+        if (!m_mipHalf.isNull()) {
+            return &m_mipHalf;
+        }
+    }
+    return base;
+}
+
+void CpuImageCanvas::scheduleAsyncSettledCache(const QImage& src, const QSize& targetPhys) {
+    const qint64 srcKey = src.cacheKey();
+    if (m_pendingSettledKey == srcKey && m_pendingSettledSize == targetPhys) {
+        return;
+    }
+    m_pendingSettledKey = srcKey;
+    m_pendingSettledSize = targetPhys;
+
+    const quint64 gen = m_settledGen->fetch_add(1, std::memory_order_relaxed) + 1;
+    QPointer<CpuImageCanvas> self(this);
+    auto alive = m_alive;
+    auto genPtr = m_settledGen;
+
+    // QImage is implicitly shared (COW) — zero copy to hand to worker thread!
+    QThreadPool::globalInstance()->start([self, alive, genPtr, gen, src, srcKey, targetPhys]() {
+        if (!alive->load(std::memory_order_acquire) || genPtr->load(std::memory_order_relaxed) != gen) {
+            return;
+        }
+
+        QImage working = src;
+        while (working.width() >= targetPhys.width() * 2 && working.height() >= targetPhys.height() * 2) {
+            if (!alive->load(std::memory_order_acquire) || genPtr->load(std::memory_order_relaxed) != gen) {
+                return;
+            }
+            working = downsampleHalfBox(working);
+        }
+        QImage crisp = working.scaled(targetPhys, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        if (!alive->load(std::memory_order_acquire) || genPtr->load(std::memory_order_relaxed) != gen || crisp.isNull()) {
+            return;
+        }
+
+        if (auto* app = QCoreApplication::instance()) {
+            QMetaObject::invokeMethod(
+                app,
+                [self, alive, genPtr, gen, srcKey, targetPhys, crisp = std::move(crisp)]() {
+                    if (self && alive->load(std::memory_order_acquire) &&
+                        genPtr->load(std::memory_order_relaxed) == gen) {
+                        self->m_settledSourceKey = srcKey;
+                        self->m_settledPhysSize = targetPhys;
+                        self->m_settledCache = crisp;
+                        self->update();
+                    }
+                },
+                Qt::QueuedConnection);
+        }
+    });
+}
+
+void CpuImageCanvas::rebuildPreviewBase() {
+    const QImage& img = m_interaction->state().image;
+    if (img.isNull()) {
+        m_previewBase = QImage();
+        return;
+    }
+    if (std::max(img.width(), img.height()) > kLivePreviewMaxDim) {
+        m_previewBase = img.scaled(kLivePreviewMaxDim, kLivePreviewMaxDim,
+                                   Qt::KeepAspectRatio, Qt::FastTransformation);
+    } else {
+        m_previewBase = img;
+    }
+}
+
+void CpuImageCanvas::updateAdjustedImages(bool fullResolution) {
+    const auto& st = m_interaction->state();
+    if (st.image.isNull() || st.colorAdj.isIdentity()) {
+        m_adjustedPreview = QImage();
+        m_adjustedFull = QImage();
+        m_usingDownsampledPreview = false;
+        invalidateRenderCaches();
+        return;
+    }
+
+    if (fullResolution || std::max(st.image.width(), st.image.height()) <= kLivePreviewMaxDim) {
+        m_adjustedFull = ImageProcessor::applyColorAdjustments(st.image, st.colorAdj);
+        m_adjustedPreview = QImage();
+        m_usingDownsampledPreview = false;
+    } else {
+        if (m_previewBase.isNull()) {
+            rebuildPreviewBase();
+        }
+        m_adjustedPreview = ImageProcessor::applyColorAdjustments(m_previewBase, st.colorAdj);
+        m_usingDownsampledPreview = true;
+    }
+    invalidateRenderCaches();
+}
+
+void CpuImageCanvas::onImageUpdated() {
+    m_fullResDebounce.stop();
+    m_previewBase = QImage(); // Lazy: only built if user actually drags a color slider!
+    invalidateRenderCaches();
+    if (!m_interaction->state().colorAdj.isIdentity()) {
+        updateAdjustedImages(true);
+    } else {
+        m_adjustedPreview = QImage();
+        m_adjustedFull = QImage();
+        m_usingDownsampledPreview = false;
+    }
+    update();
+}
+
+void CpuImageCanvas::onColorAdjustmentsUpdated() {
+    const auto& st = m_interaction->state();
+    if (st.colorAdj.isIdentity()) {
+        m_fullResDebounce.stop();
+        m_adjustedPreview = QImage();
+        m_adjustedFull = QImage();
+        m_usingDownsampledPreview = false;
+        invalidateRenderCaches();
+        update();
+        return;
+    }
+
+    updateAdjustedImages(false);
+    if (m_usingDownsampledPreview) {
+        m_fullResDebounce.start();
+    }
+    update();
+}
+
+void CpuImageCanvas::paintEvent(QPaintEvent* event) {
+    Q_UNUSED(event);
+    QPainter p(this);
+
+    const auto& st = m_interaction->state();
+    const QColor bg = st.darkTheme ? QColor(17, 19, 23) : QColor(238, 241, 246);
+    p.fillRect(rect(), bg);
+
+    if (st.image.isNull()) {
+        return;
+    }
+
+    const QRectF dstRect = m_interaction->imageRectOnWidget(size());
+    const qreal dpr = std::max<qreal>(1.0, devicePixelRatioF());
+    const int physDstW = std::max(1, static_cast<int>(std::lround(dstRect.width() * dpr)));
+    const int physDstH = std::max(1, static_cast<int>(std::lround(dstRect.height() * dpr)));
+
+    const QImage* baseImg = &st.image;
+    if (!st.colorAdj.isIdentity()) {
+        if (m_usingDownsampledPreview && !m_adjustedPreview.isNull()) {
+            baseImg = &m_adjustedPreview;
+        } else if (!m_adjustedFull.isNull()) {
+            baseImg = &m_adjustedFull;
+        }
+    }
+
+    const bool hasPreviewRot = std::fabs(st.previewRotationDeg) >= 0.05;
+    if (hasPreviewRot) {
+        const QImage* mipImg = selectMipSource(baseImg, physDstW, physDstH);
+        p.save();
+        p.translate(dstRect.center());
+        p.rotate(st.previewRotationDeg);
+        const QRectF localRect(-dstRect.width() * 0.5, -dstRect.height() * 0.5,
+                               dstRect.width(), dstRect.height());
+        m_interaction->paintCheckerboard(p, localRect);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawImage(localRect, *mipImg);
+        p.restore();
+        m_interaction->paintOverlays(p, size());
+        return;
+    }
+
+    m_interaction->paintCheckerboard(p, dstRect);
+
+    const bool interacting = m_interaction->isInteracting();
+    const QImage* drawImg = baseImg;
+    bool useSmooth = (st.zoom < 4.0);
+
+    // Two-stage High-DPI downscaling:
+    // - If settled crisp cache is ready, blit 1:1 with zero filter overhead
+    // - For large images (>1080p), paint Frame 1 immediately and compute crisp High-DPI cache asynchronously!
+    if (physDstW < baseImg->width() && physDstH < baseImg->height()) {
+        const QSize targetPhys(physDstW, physDstH);
+        const bool settledHit = (m_settledSourceKey == baseImg->cacheKey() &&
+                                 m_settledPhysSize == targetPhys &&
+                                 !m_settledCache.isNull());
+        if (!interacting && settledHit) {
+            drawImg = &m_settledCache;
+            useSmooth = false;
+        } else if (!interacting && physDstW <= kMaxSettledCacheDim && physDstH <= kMaxSettledCacheDim &&
+                   physDstW >= 16 && physDstH >= 16) {
+            const qint64 pixels = static_cast<qint64>(baseImg->width()) * static_cast<qint64>(baseImg->height());
+            if (pixels > kAsyncSettlePixelThreshold) {
+                // Non-blocking Frame 1: draw fast immediately, sharpen asynchronously on worker thread!
+                drawImg = baseImg;
+                useSmooth = false;
+                scheduleAsyncSettledCache(*baseImg, targetPhys);
+            } else {
+                const QImage* mipSrc = selectMipSource(baseImg, physDstW, physDstH);
+                m_settledCache = mipSrc->scaled(targetPhys, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                m_settledSourceKey = baseImg->cacheKey();
+                m_settledPhysSize = targetPhys;
+                if (!m_settledCache.isNull()) {
+                    drawImg = &m_settledCache;
+                    useSmooth = false;
+                }
+            }
+        } else {
+            drawImg = selectMipSource(baseImg, physDstW, physDstH);
+        }
+    }
+
+    p.setRenderHint(QPainter::SmoothPixmapTransform, useSmooth);
+
+    const QRectF visibleDst = dstRect.intersected(QRectF(rect()));
+    if (!visibleDst.isEmpty() && dstRect.width() > 0.0 && dstRect.height() > 0.0) {
+        const double sx = static_cast<double>(drawImg->width()) / dstRect.width();
+        const double sy = static_cast<double>(drawImg->height()) / dstRect.height();
+        const QRectF srcRect(
+            (visibleDst.left() - dstRect.left()) * sx,
+            (visibleDst.top() - dstRect.top()) * sy,
+            visibleDst.width() * sx,
+            visibleDst.height() * sy);
+        p.drawImage(visibleDst, *drawImg, srcRect);
+    }
+
+    m_interaction->paintOverlays(p, size());
+}
+
+void CpuImageCanvas::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    if (m_interaction && m_interaction->state().fitMode == FitMode::FitToWindow) {
+        m_interaction->fitToWindow(size());
+    }
+}
+
+void CpuImageCanvas::mousePressEvent(QMouseEvent* event) {
+    if (m_interaction) m_interaction->handleMousePress(event, this);
+}
+
+void CpuImageCanvas::mouseMoveEvent(QMouseEvent* event) {
+    if (m_interaction) m_interaction->handleMouseMove(event, this);
+}
+
+void CpuImageCanvas::mouseReleaseEvent(QMouseEvent* event) {
+    if (m_interaction) m_interaction->handleMouseRelease(event, this);
+}
+
+void CpuImageCanvas::mouseDoubleClickEvent(QMouseEvent* event) {
+    if (m_interaction) m_interaction->handleMouseDoubleClick(event, this);
+}
+
+void CpuImageCanvas::wheelEvent(QWheelEvent* event) {
+    if (m_interaction) m_interaction->handleWheel(event, this);
+}
+
+void CpuImageCanvas::leaveEvent(QEvent* event) {
+    QWidget::leaveEvent(event);
+    if (m_interaction) m_interaction->handleLeave(this);
+}
+
+void CpuImageCanvas::keyPressEvent(QKeyEvent* event) {
+    if (m_interaction && m_interaction->handleKeyPress(event)) {
+        event->accept();
+        return;
+    }
+    QWidget::keyPressEvent(event);
+}
+
+} // namespace iris

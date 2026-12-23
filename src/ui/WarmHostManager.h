@@ -1,0 +1,88 @@
+#pragma once
+
+#include "core/AppConfig.h"
+#include "image/ImageCache.h"
+
+#include <QObject>
+#include <QPointer>
+#include <QVector>
+#include <atomic>
+#include <optional>
+#include <thread>
+
+class QMenu;
+class QSystemTrayIcon;
+class QTimer;
+
+namespace iris {
+
+class MainWindow;
+
+// Manages optional low-footprint background residency, Named Pipe IPC listener,
+// single pre-warmed standby MainWindow pool, shared ImageCache, and system tray icon.
+class WarmHostManager : public QObject {
+    Q_OBJECT
+
+public:
+    explicit WarmHostManager(QObject* parent = nullptr);
+    ~WarmHostManager() override;
+
+    // Acquire per-user single-host mutex (returns true if this process owns the warm host role)
+    bool tryAcquireHostRole();
+    bool ownsHostRole() const { return m_ownsHostRole; }
+
+    ImageCache* sharedCache() { return &m_sharedCache; }
+
+    // Synchronize resident mode, tray icon, pipe server, and standby window with AppConfig
+    void syncResidentConfiguration();
+
+    // Start in silent background warm-standby mode (no visible window yet)
+    void startInBackground();
+
+    // Open a file/folder or welcome window (reuses standby window for instant < 50ms display!)
+    MainWindow* openTargetWindow(const QString& targetPath,
+                                 std::optional<RenderEngineMode> sessionOverride = std::nullopt,
+                                 quint64 launcherStartTickMs = 0,
+                                 const QString& warmLogPath = QString(),
+                                 bool allowReuseExisting = true);
+
+    void broadcastSettingsChanged();
+    void quitCompletely();
+
+private:
+    void startPipeServer();
+    void stopPipeServer();
+    void pipeServerLoop();
+
+    void setupTrayIcon();
+    void teardownTrayIcon();
+    void scheduleStandbyReplenish(int delayMs);
+    void ensureStandbyWindowNow();
+    void destroyStandbyWindow();
+    void onVisibleWindowClosed(MainWindow* win);
+    void scheduleIdleMemoryTrim(int delayMs);
+    void triggerBurstPriority();
+
+    ImageCache m_sharedCache;
+
+    bool m_ownsHostRole = false;
+    bool m_residentActive = false;
+    bool m_quitting = false;
+
+    QVector<QPointer<MainWindow>> m_activeWindows;
+    QPointer<MainWindow> m_standbyWindow;
+
+    QSystemTrayIcon* m_trayIcon = nullptr;
+    QMenu* m_trayMenu = nullptr;
+    QTimer* m_standbyTimer = nullptr;
+    QTimer* m_trimTimer = nullptr;
+    QTimer* m_priorityRestoreTimer = nullptr;
+
+    // Win32 handles stored as void* to avoid polluting headers with <windows.h>
+    void* m_hostMutex = nullptr;
+    void* m_stopEvent = nullptr;
+    std::atomic<bool> m_pipeRunning{false};
+    std::thread m_pipeThread;
+};
+
+} // namespace iris

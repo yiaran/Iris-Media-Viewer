@@ -1,0 +1,7 @@
+<RCC>
+  <qresource prefix="/">
+    <file>icons/iris.svg</file>
+    <file>styles/dark.qss</file>
+    <file>styles/light.qss</file>
+  </qresource>
+</RCC>
