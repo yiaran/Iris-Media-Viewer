@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QImage>
+#include "image/AnimationStream.h"
 #include <QTimer>
 #include <QVector>
 #include <QWidget>
@@ -17,24 +17,23 @@ class AnimControlBar : public QWidget {
 public:
     explicit AnimControlBar(QWidget* parent = nullptr);
 
-    void setAnimation(const QVector<QImage>& frames, const QVector<int>& delaysMs);
+    void setAnimation(const LoadedImage& first, qint64 historyBytes);
     void clearAnimation();
-    bool hasAnimation() const { return m_frames.size() > 1; }
+    bool hasAnimation() const { return m_stream.count() > 1; }
 
     void togglePlayPause();
     void stepFrame(int delta);
     QImage currentFrame() const;
 
 signals:
+    void failed(const QString& error);
     void frameChanged(const QImage& frame, int index, int total);
 
 private:
     void scheduleNextFrame();
-    void showCurrentFrame();
 
-    QVector<QImage> m_frames;
-    QVector<int> m_delaysMs;
-    int m_currentIndex = 0;
+    AnimationStream m_stream;
+    int m_targetIndex = 0;
     bool m_playing = false;
     double m_speed = 1.0;
 

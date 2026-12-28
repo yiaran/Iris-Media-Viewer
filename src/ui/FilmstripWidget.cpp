@@ -3,11 +3,12 @@
 #include "image/ImageCache.h"
 #include "ui/ThemeManager.h"
 
-#include <QDir>
+#include "core/MediaListModel.h"
+
+#include <functional>
 #include <QEvent>
-#include <QFileInfo>
 #include <QFontMetrics>
-#include <QListWidget>
+#include <QListView>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -29,8 +30,8 @@ constexpr QSize kGridSize(106, 92);
 
 class FilmstripItemDelegate : public QStyledItemDelegate {
 public:
-    explicit FilmstripItemDelegate(QObject* parent = nullptr)
-        : QStyledItemDelegate(parent) {}
+    FilmstripItemDelegate(QObject* parent, std::function<QIcon(int)> iconAt)
+        : QStyledItemDelegate(parent), m_iconAt(std::move(iconAt)) {}
 
     QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override {
         return kItemSize;
@@ -64,7 +65,7 @@ public:
         const qreal thumbY = cardRect.top() + 5.0;
         const QRectF thumbRect(thumbX, thumbY, kThumbSize.width(), kThumbSize.height());
 
-        const QIcon icon = qvariant_cast<QIcon>(index.data(Qt::DecorationRole));
+        const QIcon icon = m_iconAt(index.row());
         if (!icon.isNull()) {
             const qreal dpr = option.widget ? std::max<qreal>(1.0, option.widget->devicePixelRatioF()) : 1.0;
             const QPixmap pm = icon.pixmap(kThumbSize, dpr);
@@ -100,13 +101,16 @@ public:
 
         painter->restore();
     }
+
+private:
+    std::function<QIcon(int)> m_iconAt;
 };
 
 } // namespace
 
-FilmstripWidget::FilmstripWidget(ImageCache* cache, QWidget* parent)
+FilmstripWidget::FilmstripWidget(ImageCache* cache, MediaListModel* files, QWidget* parent)
     : QWidget(parent)
-    , m_cache(cache) {
+    , m_cache(cache), m_files(files) {
     setProperty("bottomPanel", true);
     setFixedHeight(114);
 
@@ -114,7 +118,7 @@ FilmstripWidget::FilmstripWidget(ImageCache* cache, QWidget* parent)
     lay->setContentsMargins(6, 4, 6, 4);
     lay->setSpacing(0);
 
-    m_list = new QListWidget(this);
+    m_list = new QListView(this);
     m_list->setObjectName(QStringLiteral("filmstripList"));
     m_list->setFocusPolicy(Qt::NoFocus);
     m_list->setViewMode(QListView::IconMode);
@@ -130,44 +134,77 @@ FilmstripWidget::FilmstripWidget(ImageCache* cache, QWidget* parent)
     m_list->setUniformItemSizes(true);
     m_list->setSpacing(2);
     m_list->setMouseTracking(true);
-    m_list->setItemDelegate(new FilmstripItemDelegate(m_list));
+    m_list->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_list->setModel(m_files);
+    m_list->setItemDelegate(new FilmstripItemDelegate(m_list, [this](int row) { return iconAt(row); }));
     m_list->viewport()->installEventFilter(this);
 
     lay->addWidget(m_list);
 
+    m_refresh.setSingleShot(true);
+    m_refresh.setInterval(12);
+    connect(&m_refresh, &QTimer::timeout, this, &FilmstripWidget::requestVisibleThumbnails);
+    const auto invalidate = [this] {
+        m_icons.clear();
+        m_firstRow = 0;
+        m_lastRow = -1;
+        if (isVisible()) m_refresh.start();
+    };
+    connect(m_files, &QAbstractItemModel::modelReset, this, invalidate);
+    connect(m_files, &QAbstractItemModel::rowsRemoved, this, invalidate);
+    connect(m_files, &QAbstractItemModel::dataChanged, this, invalidate);
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](bool) {
+        m_placeholders.clear();
         m_list->viewport()->update();
     });
-
-    connect(m_list, &QListWidget::currentRowChanged, this, [this](int row) {
-        if (!m_suppressSelection && row >= 0 && row < m_entries.size()) {
-            emit entryActivated(row);
-        }
+    connect(m_list, &QListView::clicked, this, [this](const QModelIndex& idx) {
+        if (idx.isValid() && idx.row() != m_activeIndex) emit entryActivated(idx.row());
     });
-    connect(m_list->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this]() {
-        requestVisibleThumbnails();
+    connect(m_list->horizontalScrollBar(), &QScrollBar::valueChanged, this, [this] {
+        if (isVisible() && !m_refresh.isActive()) m_refresh.start();
     });
 
     if (m_cache) {
-        connect(m_cache, &ImageCache::thumbnailReady, this, [this](const QString& path, const QImage& thumb) {
-            const QString key = QDir::cleanPath(QFileInfo(path).absoluteFilePath()).toLower();
-            auto it = m_pathToRow.constFind(key);
-            if (it != m_pathToRow.constEnd()) {
-                const int row = it.value();
-                if (auto* item = m_list->item(row)) {
-                    item->setIcon(makeThumbIcon(thumb));
-                }
+        connect(m_cache.data(), &ImageCache::thumbnailInvalidated, this, &FilmstripWidget::refreshEntryThumbnail);
+        connect(m_cache.data(), &ImageCache::thumbnailsCleared, this, [this] {
+            m_icons.clear();
+            m_list->viewport()->update();
+        });
+        connect(m_cache.data(), &ImageCache::thumbnailReady, this, [this](const QString& path, const QImage& thumb) {
+            if (!isVisible()) return;
+            const int row = m_files->rowForPath(path);
+            if (row >= m_firstRow && row <= m_lastRow) {
+                m_icons.insert(row, makeThumbIcon(thumb));
+                m_list->update(m_files->index(row));
             }
         });
     }
 }
 
+FilmstripWidget::~FilmstripWidget() {
+    if (m_cache) m_cache->cancelRequests(m_requests);
+}
+
 void FilmstripWidget::showEvent(QShowEvent* event) {
     QWidget::showEvent(event);
-    requestVisibleThumbnails();
+    setActiveIndex(m_activeIndex);
+    m_refresh.start();
+}
+
+void FilmstripWidget::hideEvent(QHideEvent* event) {
+    m_refresh.stop();
+    if (m_cache) m_cache->cancelRequests(m_requests);
+    m_icons.clear();
+    QWidget::hideEvent(event);
 }
 
 bool FilmstripWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == m_list->viewport() && event->type() == QEvent::DevicePixelRatioChange) {
+        m_placeholders.clear();
+        m_icons.clear();
+        m_refresh.start();
+    }
+    if (watched == m_list->viewport() && event->type() == QEvent::Resize) m_refresh.start();
     if (watched == m_list->viewport() && event->type() == QEvent::Wheel) {
         auto* we = static_cast<QWheelEvent*>(event);
         const int delta = (we->angleDelta().y() != 0) ? we->angleDelta().y() : we->angleDelta().x();
@@ -256,80 +293,49 @@ QIcon FilmstripWidget::makeThumbIcon(const QImage& img) const {
     return QIcon(pm);
 }
 
-void FilmstripWidget::setEntries(const QVector<MediaEntry>& entries, int activeIndex) {
-    m_suppressSelection = true;
-    m_entries = entries;
-    m_pathToRow.clear();
-    m_list->clear();
-
-    for (int i = 0; i < entries.size(); ++i) {
-        const MediaEntry& e = entries[i];
-        const QString key = QDir::cleanPath(QFileInfo(e.filePath).absoluteFilePath()).toLower();
-        m_pathToRow.insert(key, i);
-
-        auto* item = new QListWidgetItem();
-        item->setText(e.fileName);
-        item->setToolTip(e.fileName);
-        item->setSizeHint(kItemSize);
-
-        if (m_cache && MediaTypes::isImageKind(e.kind)) {
-            if (auto cached = m_cache->getThumbnail(e.filePath)) {
-                item->setIcon(makeThumbIcon(*cached));
-            } else {
-                item->setIcon(makePlaceholderIcon(e.kind));
-            }
-        } else {
-            item->setIcon(makePlaceholderIcon(e.kind));
-        }
-        m_list->addItem(item);
-    }
-
-    if (activeIndex >= 0 && activeIndex < m_entries.size()) {
-        m_list->setCurrentRow(activeIndex);
-        m_list->scrollToItem(m_list->item(activeIndex), QAbstractItemView::PositionAtCenter);
-    }
-    m_suppressSelection = false;
-    requestVisibleThumbnails();
+QIcon FilmstripWidget::iconAt(int row) {
+    if (row < 0 || row >= m_files->rowCount()) return {};
+    const auto icon = m_icons.constFind(row);
+    if (icon != m_icons.cend()) return icon.value();
+    const auto kind = m_files->entries().at(row).kind;
+    auto& placeholder = m_placeholders[kind];
+    if (placeholder.isNull()) placeholder = makePlaceholderIcon(kind);
+    return placeholder;
 }
 
-void FilmstripWidget::setActiveIndex(int index) {
-    if (index < 0 || index >= m_entries.size()) {
-        return;
-    }
-    m_suppressSelection = true;
-    m_list->setCurrentRow(index);
-    m_list->scrollToItem(m_list->item(index), QAbstractItemView::EnsureVisible);
-    m_suppressSelection = false;
-    requestVisibleThumbnails();
+void FilmstripWidget::setActiveIndex(int row) {
+    m_activeIndex = row;
+    if (!isVisible()) return;
+    const auto idx = m_files->index(row);
+    m_list->setCurrentIndex(idx);
+    if (idx.isValid()) m_list->scrollTo(idx, QAbstractItemView::EnsureVisible);
+    else m_list->clearSelection();
+    if (!m_refresh.isActive()) m_refresh.start();
 }
 
-void FilmstripWidget::refreshEntryThumbnail(const QString& filePath) {
-    if (!m_cache) {
-        return;
-    }
-    m_cache->requestThumbnail(filePath, kThumbSize * 2);
+void FilmstripWidget::refreshEntryThumbnail(const QString& path) {
+    const int row = m_files->rowForPath(path);
+    if (row < 0) return;
+    m_icons.remove(row);
+    if (isVisible()) m_refresh.start();
 }
 
 void FilmstripWidget::requestVisibleThumbnails() {
-    if (!m_cache || !isVisible() || m_entries.isEmpty()) {
-        return;
-    }
-    const QModelIndex firstIdx = m_list->indexAt(QPoint(4, 16));
-    const QModelIndex lastIdx = m_list->indexAt(QPoint(std::max(8, m_list->viewport()->width() - 4), 16));
-    int startRow = firstIdx.isValid() ? std::max(0, firstIdx.row() - 4) : 0;
-    int endRow = lastIdx.isValid()
-        ? std::min(static_cast<int>(m_entries.size()) - 1, lastIdx.row() + 6)
-        : std::min(static_cast<int>(m_entries.size()) - 1, startRow + 18);
-
-    for (int r = startRow; r <= endRow; ++r) {
-        const MediaEntry& e = m_entries[r];
-        if (!MediaTypes::isImageKind(e.kind)) {
-            continue;
-        }
-        if (!m_cache->getThumbnail(e.filePath).has_value()) {
-            m_cache->requestThumbnail(e.filePath, kThumbSize * 2);
+    if (!m_cache || !isVisible() || !m_files->rowCount()) return;
+    // The horizontal scrollbar is in pixels. indexAt() may hit a gap between cards.
+    const int left = m_list->horizontalScrollBar()->value();
+    const int right = left + m_list->viewport()->width();
+    m_firstRow = std::max(0, left / kGridSize.width() - 4);
+    m_lastRow = std::min(m_files->rowCount() - 1, right / kGridSize.width() + 6);
+    m_icons.removeIf([this](auto it) { return it.key() < m_firstRow || it.key() > m_lastRow; });
+    QStringList paths;
+    for (int row = m_firstRow; row <= m_lastRow; ++row) {
+        const auto& entry = m_files->entries().at(row);
+        if (!m_icons.contains(row) && MediaTypes::isImageKind(entry.kind)) {
+            paths.append(entry.filePath);
         }
     }
+    m_cache->requestVisibleThumbnails(paths, kThumbSize * 2, m_requests);
 }
 
 } // namespace iris

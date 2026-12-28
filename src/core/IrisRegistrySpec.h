@@ -13,6 +13,8 @@ inline constexpr const wchar_t* kProgIdAudio = L"Iris.Audio";
 inline constexpr const wchar_t* kRegisteredAppName = L"Iris";
 inline constexpr const wchar_t* kCapabilitiesPath = L"Software\\Iris\\Capabilities";
 inline constexpr const wchar_t* kAutoStartValueName = L"IrisWarmHost";
+inline constexpr const wchar_t* kExitEvent = L"Local\\IrisExitRequest_";
+inline constexpr const wchar_t* kExitDeclined = L"Local\\IrisExitDeclined_";
 inline constexpr const wchar_t* kWarmHostPipeName = L"\\\\.\\pipe\\IrisWarmHost_v1";
 
 inline constexpr std::array<const wchar_t*, 14> kImageExtensions = {

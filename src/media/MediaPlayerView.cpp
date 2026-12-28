@@ -113,10 +113,11 @@ QPixmap renderRoundedCover(const QImage& cover, int logicalSizePx, qreal dpr) {
 
 } // namespace
 
-MediaPlayerView::MediaPlayerView(QWidget* parent)
+MediaPlayerView::MediaPlayerView(QWidget* parent, IMediaBackend* backend)
     : QWidget(parent) {
     setMouseTracking(true);
-    m_backend = new QtMediaBackend(this);
+    m_backend = backend ? backend : new QtMediaBackend(this);
+    if (backend) backend->setParent(this);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
@@ -155,7 +156,12 @@ MediaPlayerView::MediaPlayerView(QWidget* parent)
     m_volumeSlider->blockSignals(false);
     m_btnMute->setText(cfg.defaultMuted() ? QStringLiteral("静音") : QStringLiteral("音量"));
 
+    connect(m_backend, &IMediaBackend::videoFrameReady, this, [this] {
+        if (m_currentKind == MediaKind::Video) emit playbackReady();
+    });
     connect(m_backend, &IMediaBackend::positionChanged, this, [this](qint64 pos) {
+        if (m_currentPath.isEmpty()) return;
+        if (pos >= 2000) m_pendingResume = false;
         if (!m_userSeeking) {
             m_seekSlider->blockSignals(true);
             m_seekSlider->setValue(static_cast<int>(std::min<qint64>(pos, INT_MAX)));
@@ -166,6 +172,7 @@ MediaPlayerView::MediaPlayerView(QWidget* parent)
                                       MediaTypes::formatDurationMs(m_durationMs)));
     });
     connect(m_backend, &IMediaBackend::durationChanged, this, [this](qint64 dur) {
+        if (m_currentPath.isEmpty()) return;
         m_durationMs = dur;
         m_seekSlider->setRange(0, static_cast<int>(std::min<qint64>(dur, INT_MAX)));
         m_timeLabel->setText(QStringLiteral("%1 / %2")
@@ -173,6 +180,10 @@ MediaPlayerView::MediaPlayerView(QWidget* parent)
                                       MediaTypes::formatDurationMs(dur)));
     });
     connect(m_backend, &IMediaBackend::playbackStateChanged, this, [this](PlaybackState st) {
+        if (st == PlaybackState::Playing) {
+            m_ended = false;
+            if (m_currentKind == MediaKind::Audio) emit playbackReady();
+        }
         m_btnPlayPause->setText(st == PlaybackState::Playing ? QStringLiteral("暂停") : QStringLiteral("播放"));
         if (st == PlaybackState::Paused) {
             persistCurrentProgress();
@@ -182,8 +193,12 @@ MediaPlayerView::MediaPlayerView(QWidget* parent)
         }
     });
     connect(m_backend, &IMediaBackend::mediaEnded, this, [this]() {
+        if (m_currentPath.isEmpty() || m_ended) return;
+        m_ended = true;
+        m_pendingResume = false;
         AppConfig::instance().savePlaybackPosition(m_currentPath, 0, m_durationMs);
         if (m_loopMode == LoopMode::SingleLoop) {
+            m_ended = false;
             m_backend->seek(0);
             m_backend->play();
         } else if (m_loopMode == LoopMode::PlayOnce) {
@@ -193,12 +208,15 @@ MediaPlayerView::MediaPlayerView(QWidget* parent)
         }
     });
     connect(m_backend, &IMediaBackend::metadataUpdated, this, [this](const MediaTrackInfo& info) {
+        if (m_currentPath.isEmpty() || (!info.filePath.isEmpty() && info.filePath != m_currentPath)) return;
         if (m_currentKind == MediaKind::Audio) {
             updateAudioCardUi(info);
         }
         emit metadataUpdated(info);
     });
     connect(m_backend, &IMediaBackend::errorOccurred, this, [this](const QString& msg) {
+        if (m_currentPath.isEmpty()) return;
+        emit playbackFailed();
         emit statusNotification(QStringLiteral("播放提示：%1").arg(msg));
     });
 }
@@ -481,8 +499,9 @@ bool MediaPlayerView::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind) {
-    persistCurrentProgress();
+    releaseCurrentMedia();
 
+    m_ended = false;
     m_currentPath = filePath;
     m_currentKind = kind;
     m_durationMs = 0;
@@ -500,6 +519,7 @@ void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind) {
     revealFullscreenControls();
 
     const qint64 savedPos = AppConfig::instance().playbackPosition(filePath);
+    m_pendingResume = savedPos > 0;
     m_backend->setPlaybackRate(m_speedCombo->currentData().toDouble());
     m_backend->open(filePath, savedPos);
 
@@ -514,29 +534,26 @@ void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind) {
 }
 
 void MediaPlayerView::stopAndSaveProgress() {
-    m_fsHideTimer.stop();
-    revealFullscreenControls();
-    persistCurrentProgress();
-    if (m_backend) {
-        m_backend->stop();
-    }
+    releaseCurrentMedia();
 }
 
 void MediaPlayerView::releaseCurrentMedia() {
+    if (m_currentPath.isEmpty()) return;
     m_fsHideTimer.stop();
     revealFullscreenControls();
+    // Snapshot before releaseSource(), which resets position and may emit signals synchronously.
     persistCurrentProgress();
     m_currentPath.clear();
+    m_currentKind = MediaKind::Unknown;
     m_durationMs = 0;
-    if (m_backend) {
-        m_backend->releaseSource();
-    }
+    m_backend->releaseSource();
 }
 
 void MediaPlayerView::persistCurrentProgress() {
-    if (!m_currentPath.isEmpty() && m_backend && m_durationMs > 5000) {
-        AppConfig::instance().savePlaybackPosition(m_currentPath, m_backend->positionMs(), m_durationMs);
-    }
+    if (m_currentPath.isEmpty() || m_ended || m_durationMs <= 5000) return;
+    const qint64 pos = m_backend->positionMs();
+    if (m_pendingResume && pos < 2000) return;
+    AppConfig::instance().savePlaybackPosition(m_currentPath, pos, m_durationMs);
 }
 
 void MediaPlayerView::togglePlayPause() {

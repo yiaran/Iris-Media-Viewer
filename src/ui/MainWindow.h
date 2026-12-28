@@ -2,13 +2,13 @@
 
 #include "core/AppConfig.h"
 #include "core/FolderScanner.h"
-#include "core/MediaTypes.h"
+#include "core/MediaListModel.h"
 #include "image/EditCommands.h"
 #include "image/ImageCache.h"
 #include "image/ImageMetadata.h"
 
 #include <QMainWindow>
-#include <QVector>
+#include <QPointer>
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -36,7 +36,7 @@ class MainWindow : public QMainWindow {
 
 public:
     explicit MainWindow(std::optional<RenderEngineMode> sessionRenderOverride = std::nullopt,
-                        bool hasInitialTarget = false,
+                        const QString& pendingPath = {},
                         ImageCache* sharedCache = nullptr,
                         QWidget* parent = nullptr);
     ~MainWindow() override;
@@ -48,6 +48,11 @@ public:
 
 signals:
     void settingsAppliedByUser();
+    void imageDecoded(qint64 decodeMs, bool preview, bool cacheHit);
+    void contentPresented();
+    void contentFailed();
+    void upgradeFailed();
+    void targetRequested();
 
 protected:
     void showEvent(QShowEvent* event) override;
@@ -57,6 +62,7 @@ protected:
     void closeEvent(QCloseEvent* event) override;
 
 private:
+    friend class ViewerBenchmark;
     enum class SideDrawerMode {
         Hidden = 0,
         Editor,
@@ -65,7 +71,7 @@ private:
     };
 
     void setupToolBar();
-    void setupCentralArea(bool deferWelcomePage);
+    void setupCentralArea();
     void setupStatusBar();
     void setupConnections();
 
@@ -80,13 +86,24 @@ private:
     OverlayHudWidget* ensureHudCreated();
     void showHud(const QString& text, int holdMs = 900);
 
+    friend class MainWindowTest;
+
     bool confirmDiscardOrSaveEdits();
+    bool canOverwrite() const;
+    bool checkSourceVersion();
+    void cancelPendingRequests();
+    void resetDocument(bool keepPixels);
+    void syncSelection();
+    void preloadNeighbors();
+    void syncEditor();
+    bool matchesRequest(const QString& path, quint64 token, const ImageCache::Tracker& owner) const;
+    QImage currentImageForExport() const;
     void freezeAnimatedFrameForEdit();
-    void openFile(const QString& filePath, bool triggerFolderScan = true);
+    void openFile(QString filePath, bool triggerFolderScan = true, int knownRow = -1);
     void openFolder(const QString& dirPath);
     void displayLoadedImage(const LoadedImage& loaded, bool resetView);
-    void onImageStage2Upgraded(const QString& path, const LoadedImage& fullLoaded, quint64 token);
-    void ensureFullResolutionLoadedForEdit();
+    void onImageStage2Upgraded(const QString& path, const LoadedImage& fullLoaded, quint64 token,
+                              const ImageCache::Tracker& owner);
     void refreshMetadataPanelIfVisible();
     void requestAsyncMetadata(const QString& filePath, const QSize& dims, int frames, const QString& format,
                               const QString& decoderUsed, qint64 decodeMs);
@@ -100,7 +117,7 @@ private:
 
     // File & edit actions
     void actionOpenFileDialog();
-    void actionSaveOverwrite();
+    bool actionSaveOverwrite();
     bool actionSaveCopyAs(const QImage& explicitImage = QImage(), const QString& suggestedStem = QString());
     void actionCopyCurrentImage();
     void actionRenameCurrentFile();
@@ -111,7 +128,7 @@ private:
     // Core engines
     FolderScanner m_scanner;
     std::unique_ptr<ImageCache> m_ownedCache;
-    ImageCache* m_imageCache = nullptr;
+    QPointer<ImageCache> m_imageCache;
     EditDocument m_editDoc;
 
     // Top toolbar & actions
@@ -164,12 +181,15 @@ private:
     // Session state
     QString m_currentDir;
     QString m_currentFilePath;
+    QString m_failedImagePath; // Navigation anchor only. Never a target for file operations.
     MediaKind m_currentKind = MediaKind::Unknown;
-    QVector<MediaEntry> m_folderEntries;
+    MediaListModel m_files;
     int m_currentIndex = -1;
     int m_lastNavDirection = 1;
     quint64 m_imageRequestToken = 0;
-    std::shared_ptr<std::atomic<quint64>> m_imageTokenTracker = std::make_shared<std::atomic<quint64>>(0);
+    ImageCache::Tracker m_imageTokenTracker = std::make_shared<std::atomic<quint64>>(0);
+    // A page turn changes the visible request but can retain several prefetch jobs.
+    ImageCache::Tracker m_neighborTracker = std::make_shared<std::atomic<quint64>>(0);
     std::shared_ptr<std::atomic<quint64>> m_metadataToken = std::make_shared<std::atomic<quint64>>(0);
     std::shared_ptr<std::atomic<bool>> m_alive = std::make_shared<std::atomic<bool>>(true);
     QString m_lastDecoderUsed;
@@ -177,6 +197,12 @@ private:
     QSize m_lastOriginalSize;
     int m_lastFrameCount = 1;
     qint64 m_lastDecodeMs = -1;
+    FileStamp m_sourceStamp;
+    bool m_loadingImage = false;
+    bool m_openFirstAfterScan = false;
+    bool m_awaitingPaint = false;
+    bool m_upgradeFailed = false;
+    bool m_protectMultiFrame = false;
     bool m_isShowingProgressivePreview = false;
     bool m_isVideoSnapshotDraft = false;
     QString m_snapshotSuggestedStem;

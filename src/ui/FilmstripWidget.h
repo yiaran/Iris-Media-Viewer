@@ -1,25 +1,26 @@
 #pragma once
 
-#include "core/MediaTypes.h"
+#include "image/ImageCache.h"
+#include <QPointer>
 
 #include <QHash>
 #include <QIcon>
-#include <QVector>
+#include <QTimer>
 #include <QWidget>
 
-class QListWidget;
+class QListView;
 
 namespace iris {
 
-class ImageCache;
+class MediaListModel;
 
 class FilmstripWidget : public QWidget {
     Q_OBJECT
 
 public:
-    explicit FilmstripWidget(ImageCache* cache, QWidget* parent = nullptr);
+    explicit FilmstripWidget(ImageCache* cache, MediaListModel* files, QWidget* parent = nullptr);
 
-    void setEntries(const QVector<MediaEntry>& entries, int activeIndex);
+    ~FilmstripWidget() override;
     void setActiveIndex(int index);
     void refreshEntryThumbnail(const QString& filePath);
 
@@ -27,19 +28,27 @@ signals:
     void entryActivated(int index);
 
 protected:
+    void hideEvent(QHideEvent* event) override;
     void showEvent(QShowEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    friend class MainWindowTest;
     void requestVisibleThumbnails();
+    QIcon iconAt(int row);
     QIcon makePlaceholderIcon(MediaKind kind) const;
     QIcon makeThumbIcon(const QImage& img) const;
 
-    ImageCache* m_cache = nullptr;
-    QListWidget* m_list = nullptr;
-    QVector<MediaEntry> m_entries;
-    QHash<QString, int> m_pathToRow;
-    bool m_suppressSelection = false;
+    QPointer<ImageCache> m_cache;
+    ImageCache::Tracker m_requests = std::make_shared<std::atomic<quint64>>(0);
+    QListView* m_list = nullptr;
+    MediaListModel* m_files;
+    QTimer m_refresh;
+    QHash<MediaKind, QIcon> m_placeholders;
+    QHash<int, QIcon> m_icons;
+    int m_firstRow = 0;
+    int m_lastRow = -1;
+    int m_activeIndex = -1;
 };
 
 } // namespace iris

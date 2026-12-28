@@ -19,7 +19,7 @@ class MediaPlayerView : public QWidget {
     Q_OBJECT
 
 public:
-    explicit MediaPlayerView(QWidget* parent = nullptr);
+    explicit MediaPlayerView(QWidget* parent = nullptr, IMediaBackend* backend = nullptr);
     ~MediaPlayerView() override;
 
     void openMedia(const QString& filePath, MediaKind kind);
@@ -38,6 +38,8 @@ public:
     QImage captureCurrentVideoFrame() const;
 
 signals:
+    void playbackReady();
+    void playbackFailed();
     void prevRequested();
     void nextRequested();
     void mediaFinishedForAutoAdvance();
@@ -89,6 +91,8 @@ private:
     MediaKind m_currentKind = MediaKind::Unknown;
     LoopMode m_loopMode = LoopMode::ListLoop;
     bool m_userSeeking = false;
+    bool m_ended = false;
+    bool m_pendingResume = false;
     bool m_isFullscreen = false;
     bool m_controlsHidden = false;
     qint64 m_durationMs = 0;

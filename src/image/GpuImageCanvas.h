@@ -28,6 +28,7 @@ public:
     void requestRepaint() override { update(); }
 
 signals:
+    void imagePainted();
     void hardwareInitFailed(const QString& reason);
     void rendererInfoReady(const QString& name);
 
@@ -57,6 +58,7 @@ private:
     int m_maxTextureSize = 4096;
     bool m_glReady = false;
     bool m_textureDirty = false;
+    bool m_pendingSwap = false;
     bool m_hasTexture = false;
     QString m_rendererInfo = QStringLiteral("GPU 硬件加速 (OpenGL)");
 

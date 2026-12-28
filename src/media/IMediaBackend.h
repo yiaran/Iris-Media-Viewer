@@ -68,6 +68,7 @@ signals:
     void positionChanged(qint64 positionMs);
     void durationChanged(qint64 durationMs);
     void playbackStateChanged(iris::PlaybackState state);
+    void videoFrameReady();
     void mediaEnded();
     void metadataUpdated(const iris::MediaTrackInfo& info);
     void errorOccurred(const QString& message);

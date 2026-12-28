@@ -67,7 +67,7 @@ private:
 
     bool m_ownsHostRole = false;
     bool m_residentActive = false;
-    bool m_quitting = false;
+    std::atomic_bool m_quitting{false};
 
     QVector<QPointer<MainWindow>> m_activeWindows;
     QPointer<MainWindow> m_standbyWindow;
@@ -79,6 +79,8 @@ private:
     QTimer* m_priorityRestoreTimer = nullptr;
 
     // Win32 handles stored as void* to avoid polluting headers with <windows.h>
+    void* m_exitRequest = nullptr;
+    void* m_exitDeclined = nullptr;
     void* m_hostMutex = nullptr;
     void* m_stopEvent = nullptr;
     std::atomic<bool> m_pipeRunning{false};

@@ -3,6 +3,7 @@
 #include "core/UpdateChecker.h"
 #include "core/WinIntegration.h"
 #include "ui/MainWindow.h"
+#include "ui/LaunchMetrics.h"
 #include "ui/ThemeManager.h"
 #include "ui/UpdateDialog.h"
 #include "ui/WarmHostManager.h"
@@ -13,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QIcon>
+#include <QImageReader>
 #include <QSurfaceFormat>
 #include <QTextStream>
 #include <QTimer>
@@ -67,6 +69,8 @@ int main(int argc, char* argv[]) {
     startupTimer.start();
 
     QApplication app(argc, argv);
+    // QImageReader's allocation limit is process-wide. Set it once before any worker starts.
+    QImageReader::setAllocationLimit(1024);
     app.setApplicationName(QStringLiteral("Iris"));
     app.setApplicationDisplayName(QStringLiteral("Iris 轻影"));
     app.setOrganizationName(QStringLiteral("Iris"));
@@ -112,28 +116,13 @@ int main(int argc, char* argv[]) {
     // Cold-start benchmark mode: standalone non-resident run for clean apples-to-apples measurement
     if (parser.isSet(benchOpt)) {
         const qint64 tAfterAppInit = startupTimer.elapsed();
-        iris::MainWindow window(sessionOverride, !initialTarget.isEmpty());
+        iris::MainWindow window(sessionOverride, initialTarget);
         const qint64 tAfterWindowCtor = startupTimer.elapsed();
-        if (!initialTarget.isEmpty()) {
-            window.openInitialTarget(initialTarget);
-        }
-        const qint64 tAfterOpenTarget = startupTimer.elapsed();
+        auto* log = new iris::LaunchMetrics(&window, parser.value(benchOpt), startupTimer, true);
+        log->setColdStart(tAfterAppInit, tAfterWindowCtor);
+        window.openInitialTarget(initialTarget);
+        log->opened(initialTarget.isEmpty());
         window.show();
-
-        const QString logPath = parser.value(benchOpt);
-        QTimer::singleShot(0, &window, [logPath, startupTimer, tAfterAppInit, tAfterWindowCtor, tAfterOpenTarget, &app]() {
-            const qint64 tFirstEventLoop = startupTimer.elapsed();
-            QFile f(logPath);
-            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                QTextStream out(&f);
-                out << "appInitMs=" << tAfterAppInit << "\n"
-                    << "windowCtorMs=" << tAfterWindowCtor << "\n"
-                    << "openTargetMs=" << tAfterOpenTarget << "\n"
-                    << "firstPaintReadyMs=" << tFirstEventLoop << "\n";
-            }
-            iris::WinIntegration::setBurstHighPriority(false);
-            app.quit();
-        });
         return app.exec();
     }
 
@@ -159,7 +148,8 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    hostManager.openTargetWindow(initialTarget, sessionOverride, 0, parser.value(warmLogOpt), false);
+    const quint64 launchTick = parser.isSet(warmLogOpt) ? qEnvironmentVariable("IRIS_LAUNCH_TICK").toULongLong() : 0;
+    hostManager.openTargetWindow(initialTarget, sessionOverride, launchTick, parser.value(warmLogOpt), false);
 
     // Defer high-DPI SVG window icon update until after first paint (app.rc supplies native iris.ico)
     QTimer::singleShot(80, &app, [&app]() {

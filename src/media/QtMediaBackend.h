@@ -48,6 +48,7 @@ private:
     QVideoWidget* m_videoWidget = nullptr;
 
     QString m_currentPath;
+    bool m_awaitingFrame = false;
     qint64 m_pendingSeekMs = 0;
     double m_desiredPlaybackRate = 1.0;
     MediaTrackInfo m_info;

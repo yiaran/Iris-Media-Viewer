@@ -40,7 +40,7 @@ public:
     int currentUndoLimit() const { return m_undoStack.undoLimit(); }
 
     void setLiveColor(const ColorAdjustments& adj);
-    void commitLiveColor();
+    void commitLiveColor(const QImage& composed = {});
     void resetLiveColor();
 
     // Command-pattern destructive operations pushed onto QUndoStack
@@ -51,7 +51,7 @@ public:
     void applyResize(const QSize& newSize);
     void applyAnnotation(const AnnotationItem& item);
 
-    void markSavedClean();
+    void markSavedClean(const QImage& composed = {});
 
     QUndoStack* undoStack() { return &m_undoStack; }
     const QUndoStack* undoStack() const { return &m_undoStack; }
@@ -65,7 +65,7 @@ private:
     friend class ReplaceImageCommand;
 
     void setBaseImageInternal(const QImage& img);
-    void ensureLiveColorCommittedBeforeTransform();
+    bool ensureLiveColorCommittedBeforeTransform();
     void updateUndoLimitForImage(const QImage& img);
     void emitDirtyIfChanged();
 

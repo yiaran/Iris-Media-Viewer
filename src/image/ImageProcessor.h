@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/FileStamp.h"
+
 #include <QColor>
 #include <QImage>
 #include <QPointF>
@@ -89,7 +91,8 @@ public:
                           const QString& targetPath,
                           const QString& formatOverride = QString(),
                           int quality = 92,
-                          QString* errorOut = nullptr);
+                          QString* errorOut = nullptr,
+                          const FileStamp* expectedTarget = nullptr);
 };
 
 } // namespace iris

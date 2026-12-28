@@ -36,6 +36,8 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QRandomGenerator>
+#include <QSignalBlocker>
+#include <QApplication>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QSvgWidget>
@@ -47,11 +49,12 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace iris {
 
 MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
-                       bool hasInitialTarget,
+                       const QString& pendingPath,
                        ImageCache* sharedCache,
                        QWidget* parent)
     : QMainWindow(parent)
@@ -65,6 +68,10 @@ MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
         m_imageCache = m_ownedCache.get();
     }
 
+    // Start the actual request while the toolbar, canvas and fonts are being prepared.
+    // openInitialTarget() joins it once the window can accept results.
+    if (!pendingPath.isEmpty()) m_imageCache->prepareFirstImage(pendingPath, m_imageTokenTracker);
+
     setWindowTitle(QStringLiteral("Iris 轻影"));
     setAcceptDrops(true);
     resize(1220, 780);
@@ -73,7 +80,7 @@ MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
     m_imageCache->setMemoryBudgetMB(cfg.cacheBudgetMB());
 
     setupToolBar();
-    setupCentralArea(hasInitialTarget);
+    setupCentralArea();
     setupStatusBar();
     setupConnections();
 
@@ -85,8 +92,7 @@ MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
 
 MainWindow::~MainWindow() {
     m_alive->store(false, std::memory_order_release);
-    m_imageTokenTracker->fetch_add(1, std::memory_order_relaxed);
-    m_metadataToken->fetch_add(1, std::memory_order_relaxed);
+    cancelPendingRequests();
     m_scanner.cancel();
     if (m_mediaView) {
         m_mediaView->stopAndSaveProgress();
@@ -223,7 +229,7 @@ void MainWindow::setupToolBar() {
     connect(m_actFullscreen, &QAction::triggered, this, &MainWindow::toggleFullscreenMode);
 }
 
-void MainWindow::setupCentralArea(bool deferWelcomePage) {
+void MainWindow::setupCentralArea() {
     auto* central = new QWidget(this);
     m_outerVLayout = new QVBoxLayout(central);
     m_outerVLayout->setContentsMargins(0, 0, 0, 0);
@@ -248,11 +254,7 @@ void MainWindow::setupCentralArea(bool deferWelcomePage) {
 
     m_mainStack->addWidget(m_imageStage);
 
-    if (!deferWelcomePage) {
-        m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
-    } else {
-        m_mainStack->setCurrentWidget(m_imageStage);
-    }
+    m_mainStack->setCurrentWidget(m_imageStage);
 
     middleH->addWidget(m_mainStack, 1);
 
@@ -279,6 +281,12 @@ AnimControlBar* MainWindow::ensureAnimBarCreated() {
 
     connect(m_animBar, &AnimControlBar::frameChanged, this, [this](const QImage& frame, int, int) {
         m_imageViewport->setImage(frame, false);
+    });
+    connect(m_animBar, &AnimControlBar::failed, this, [this](const QString& error) {
+        const QImage current = m_animBar->currentFrame();
+        m_animBar->clearAnimation();
+        if (!current.isNull() && !m_editDoc.isDirty()) m_editDoc.replaceBaseImagePreservingSource(current);
+        statusBar()->showMessage(error, 5000);
     });
     return m_animBar;
 }
@@ -426,15 +434,7 @@ EditToolbar* MainWindow::ensureEditToolbarCreated() {
     connect(m_editToolbar, &EditToolbar::overwriteSaveRequested, this, &MainWindow::actionSaveOverwrite);
     connect(m_editToolbar, &EditToolbar::copyImageRequested, this, &MainWindow::actionCopyCurrentImage);
 
-    if (m_editDoc.hasImage()) {
-        m_editToolbar->syncImageSize(m_editDoc.baseImage().size());
-        m_editToolbar->syncColorAdjustments(m_editDoc.liveColor());
-    }
-    m_editToolbar->syncUndoRedoState(
-        m_editDoc.undoStack()->canUndo(),
-        m_editDoc.undoStack()->canRedo(),
-        m_editDoc.isDirty(),
-        !m_editDoc.sourcePath().isEmpty() && !m_isVideoSnapshotDraft);
+    syncEditor();
     return m_editToolbar;
 }
 
@@ -442,7 +442,7 @@ PlaylistPanel* MainWindow::ensurePlaylistPanelCreated() {
     if (m_playlistPanel) {
         return m_playlistPanel;
     }
-    m_playlistPanel = new PlaylistPanel(m_sideDrawer);
+    m_playlistPanel = new PlaylistPanel(&m_files, m_sideDrawer);
     m_sideDrawer->addWidget(m_playlistPanel);
     connect(m_playlistPanel, &PlaylistPanel::fileSelected, this, [this](const QString& path) {
         if (m_isVideoSnapshotDraft ||
@@ -450,7 +450,7 @@ PlaylistPanel* MainWindow::ensurePlaylistPanelCreated() {
             openFile(path, false);
         }
     });
-    m_playlistPanel->setEntries(m_folderEntries, m_currentFilePath);
+    m_playlistPanel->setActiveIndex(m_currentIndex);
     return m_playlistPanel;
 }
 
@@ -467,19 +467,19 @@ FilmstripWidget* MainWindow::ensureFilmstripCreated() {
     if (m_filmstrip) {
         return m_filmstrip;
     }
-    m_filmstrip = new FilmstripWidget(m_imageCache, centralWidget());
+    m_filmstrip = new FilmstripWidget(m_imageCache, &m_files, centralWidget());
     m_filmstrip->setVisible(false);
     m_outerVLayout->addWidget(m_filmstrip, 0);
     connect(m_filmstrip, &FilmstripWidget::entryActivated, this, [this](int index) {
-        if (index >= 0 && index < m_folderEntries.size()) {
-            const QString target = m_folderEntries[index].filePath;
+        if (index >= 0 && index < m_files.entries().size()) {
+            const QString target = m_files.entries()[index].filePath;
             if (m_isVideoSnapshotDraft ||
                 QDir::cleanPath(target).compare(QDir::cleanPath(m_currentFilePath), Qt::CaseInsensitive) != 0) {
-                openFile(target, false);
+                openFile(target, false, index);
             }
         }
     });
-    m_filmstrip->setEntries(m_folderEntries, m_currentIndex);
+    m_filmstrip->setActiveIndex(m_currentIndex);
     return m_filmstrip;
 }
 
@@ -515,46 +515,54 @@ void MainWindow::setupConnections() {
     });
 
     connect(&m_scanner, &FolderScanner::scanFinished, this,
-            [this](const QString& dirPath, const QVector<MediaEntry>& entries, int focusIndex, quint64) {
-                if (QDir::cleanPath(dirPath).compare(QDir::cleanPath(m_currentDir), Qt::CaseInsensitive) != 0) {
-                    return;
-                }
-                m_folderEntries = entries;
-                m_currentIndex = focusIndex;
-                if (m_playlistPanel) {
-                    m_playlistPanel->setEntries(entries, m_currentFilePath);
-                }
-                if (m_filmstrip) {
-                    m_filmstrip->setEntries(entries, m_currentIndex);
-                }
-
-                if (m_currentIndex >= 0 && MediaTypes::isImageKind(m_currentKind) && !m_isVideoSnapshotDraft) {
-                    m_imageCache->preloadNeighbors(m_folderEntries, m_currentIndex, 2, m_lastNavDirection);
-                } else if (m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft && !entries.isEmpty()) {
-                    openFile(entries.first().filePath, false);
+            [this](const QString& dirPath, const QVector<MediaEntry>& entries, int, quint64, const PathIndex& paths) {
+                if (dirPath.compare(m_currentDir, Qt::CaseInsensitive) != 0) return;
+                const bool openFirst = std::exchange(m_openFirstAfterScan, false);
+                m_files.resetDirectory(entries, paths);
+                // The user may have moved on since the scan started.
+                m_currentIndex = m_files.rowForPath(m_currentFilePath);
+                syncSelection();
+                if (openFirst && m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft) {
+                    if (!entries.isEmpty()) openFile(entries.first().filePath, false, 0);
+                    else emit contentFailed();
+                } else {
+                    preloadNeighbors();
                 }
                 updateToolbarState();
                 updateWindowTitleAndStatus();
             });
 
-    connect(m_imageCache, &ImageCache::imageReady, this,
-            [this](const QString&, const LoadedImage& loaded, quint64 token) {
-                if (token != m_imageRequestToken) {
-                    return;
-                }
-                if (!loaded.ok) {
-                    m_statusFile->setText(QStringLiteral("加载失败：%1").arg(loaded.errorMessage));
-                    QMessageBox::warning(this, QStringLiteral("无法打开图片"), loaded.errorMessage);
+    connect(m_imageCache.data(), &ImageCache::imageReady, this,
+            [this](const QString& path, const LoadedImage& loaded, quint64 token, const ImageCache::Tracker& owner) {
+                if (!m_loadingImage || !matchesRequest(path, token, owner)) return;
+                if (!loaded.ok || loaded.image.isNull()) {
+                    cancelPendingRequests();
+                    resetDocument(false);
+                    m_failedImagePath = path;
+                    m_currentFilePath.clear();
+                    m_currentKind = MediaKind::Unknown;
+                    m_currentIndex = -1;
+                    syncSelection();
+                    if (m_drawerMode == SideDrawerMode::Editor) setSideDrawer(SideDrawerMode::Hidden);
+                    m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
+                    updateToolbarState();
+                    updateWindowTitleAndStatus();
+                    statusBar()->showMessage(QStringLiteral("加载失败：%1  %2")
+                                                 .arg(QFileInfo(path).fileName(), loaded.errorMessage), 5000);
+                    emit contentFailed();
                     return;
                 }
                 displayLoadedImage(loaded, true);
-                if (m_currentIndex >= 0) {
-                    m_imageCache->preloadNeighbors(m_folderEntries, m_currentIndex, 2, m_lastNavDirection);
-                }
+                preloadNeighbors();
             });
 
-    connect(m_imageCache, &ImageCache::imageUpgraded, this, &MainWindow::onImageStage2Upgraded);
+    connect(m_imageCache.data(), &ImageCache::imageUpgraded, this, &MainWindow::onImageStage2Upgraded);
 
+    connect(m_imageViewport, &ImageViewportWidget::imagePainted, this, [this] {
+        if (!m_awaitingPaint || m_loadingImage || !MediaTypes::isImageKind(m_currentKind)) return;
+        m_awaitingPaint = false;
+        emit contentPresented();
+    });
     connect(m_imageViewport, &ImageViewportWidget::zoomChanged, this, [this](double z) {
         const int pct = static_cast<int>(std::lround(z * 100.0));
         m_statusZoom->setText(QStringLiteral("%1%").arg(pct));
@@ -591,6 +599,7 @@ void MainWindow::setupConnections() {
             3000);
     });
     connect(m_imageViewport, &ImageViewportWidget::cropConfirmed, this, [this](const QRect& rect) {
+        if (!m_editDoc.hasImage()) return;
         freezeAnimatedFrameForEdit();
         m_editDoc.applyCrop(rect);
         if (m_editToolbar) m_editToolbar->resetToolToPan();
@@ -602,6 +611,7 @@ void MainWindow::setupConnections() {
         m_imageViewport->setTool(CanvasTool::Pan);
     });
     connect(m_imageViewport, &ImageViewportWidget::annotationCompleted, this, [this](const AnnotationItem& item) {
+        if (!m_editDoc.hasImage()) return;
         freezeAnimatedFrameForEdit();
         m_editDoc.applyAnnotation(item);
     });
@@ -620,7 +630,7 @@ void MainWindow::setupConnections() {
                 m_editDoc.undoStack()->canUndo(),
                 m_editDoc.undoStack()->canRedo(),
                 m_editDoc.isDirty(),
-                !m_editDoc.sourcePath().isEmpty() && !m_isVideoSnapshotDraft);
+                canOverwrite());
         }
         updateToolbarState();
         updateWindowTitleAndStatus();
@@ -633,7 +643,7 @@ void MainWindow::setupConnections() {
                 m_editDoc.undoStack()->canUndo(),
                 m_editDoc.undoStack()->canRedo(),
                 m_editDoc.isDirty(),
-                !m_editDoc.sourcePath().isEmpty() && !m_isVideoSnapshotDraft);
+                canOverwrite());
         }
         updateWindowTitleAndStatus();
     });
@@ -643,7 +653,7 @@ void MainWindow::setupConnections() {
                 m_editDoc.undoStack()->canUndo(),
                 m_editDoc.undoStack()->canRedo(),
                 m_editDoc.isDirty(),
-                !m_editDoc.sourcePath().isEmpty() && !m_isVideoSnapshotDraft);
+                canOverwrite());
         }
         updateWindowTitleAndStatus();
     });
@@ -685,10 +695,12 @@ void MainWindow::performRedo() {
 }
 
 void MainWindow::updateToolbarState() {
-    const bool hasImage = MediaTypes::isImageKind(m_currentKind) && m_editDoc.hasImage();
+    const bool hasImage = MediaTypes::isImageKind(m_currentKind) && (m_editDoc.hasImage() || m_isShowingProgressivePreview);
+    const bool canExport = hasImage && m_editDoc.hasImage();
     const bool hasVideo = (m_currentKind == MediaKind::Video);
-    const bool hasRealFile = !m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft;
-    const bool canNavigate = m_folderEntries.size() > 1;
+    const bool hasRealFile = !m_loadingImage && !m_isShowingProgressivePreview &&
+                             !m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft;
+    const bool canNavigate = m_files.entries().size() > 1;
 
     m_actPrev->setEnabled(canNavigate);
     m_actNext->setEnabled(canNavigate);
@@ -698,19 +710,19 @@ void MainWindow::updateToolbarState() {
     m_actZoom100->setEnabled(hasImage);
     m_actZoomIn->setEnabled(hasImage);
     m_actMagnifier->setEnabled(hasImage);
-    m_actEdit->setEnabled(hasImage);
+    m_actEdit->setEnabled(hasImage || m_loadingImage);
 
-    if (!hasImage && m_actMagnifier->isChecked()) {
+    if (!hasImage && !m_loadingImage && m_actMagnifier->isChecked()) {
         m_actMagnifier->blockSignals(true);
         m_actMagnifier->setChecked(false);
         m_actMagnifier->blockSignals(false);
         m_imageViewport->setTool(CanvasTool::Pan);
     }
 
-    m_actFilmstrip->setEnabled(!m_folderEntries.isEmpty());
+    m_actFilmstrip->setEnabled(!m_files.entries().isEmpty());
 
-    if (m_actFileCopy) m_actFileCopy->setEnabled(hasImage || hasVideo);
-    if (m_actFileSaveAs) m_actFileSaveAs->setEnabled(hasImage || hasVideo);
+    if (m_actFileCopy) m_actFileCopy->setEnabled(canExport || hasVideo);
+    if (m_actFileSaveAs) m_actFileSaveAs->setEnabled(canExport || hasVideo);
     if (m_actFileRename) m_actFileRename->setEnabled(hasRealFile);
     if (m_actFileReveal) m_actFileReveal->setEnabled(hasRealFile);
     if (m_actFileTrash) m_actFileTrash->setEnabled(hasRealFile);
@@ -724,10 +736,20 @@ MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
     m_mediaView = new MediaPlayerView(m_mainStack);
     m_mainStack->addWidget(m_mediaView);
 
+    connect(m_mediaView, &MediaPlayerView::playbackReady, this, [this] {
+        if (!m_awaitingPaint || !MediaTypes::isMediaPlaybackKind(m_currentKind)) return;
+        m_awaitingPaint = false;
+        emit contentPresented();
+    });
+    connect(m_mediaView, &MediaPlayerView::playbackFailed, this, [this] {
+        if (!m_awaitingPaint || !MediaTypes::isMediaPlaybackKind(m_currentKind)) return;
+        m_awaitingPaint = false;
+        emit contentFailed();
+    });
     connect(m_mediaView, &MediaPlayerView::prevRequested, this, [this]() { navigateBy(-1); });
     connect(m_mediaView, &MediaPlayerView::nextRequested, this, [this]() { navigateBy(1); });
     connect(m_mediaView, &MediaPlayerView::mediaFinishedForAutoAdvance, this, [this]() {
-        navigateBy(1, true);
+        if (MediaTypes::isMediaPlaybackKind(m_currentKind) && !QApplication::activeModalWidget()) navigateBy(1, true);
     });
     connect(m_mediaView, &MediaPlayerView::fullscreenToggleRequested, this, &MainWindow::toggleFullscreenMode);
     connect(m_mediaView, &MediaPlayerView::statusNotification, this, [this](const QString& msg) {
@@ -750,20 +772,27 @@ MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
             });
     connect(m_mediaView, &MediaPlayerView::screenshotToEditorRequested, this,
             [this](const QImage& frame, const QString& stem) {
+                if (frame.isNull() || m_currentKind != MediaKind::Video) return;
+                cancelPendingRequests();
+                resetDocument(false);
                 m_isVideoSnapshotDraft = true;
                 m_snapshotSuggestedStem = stem;
                 m_snapshotOriginDir = m_currentDir;
                 m_currentFilePath.clear();
                 m_currentKind = MediaKind::Image;
-                if (m_animBar) m_animBar->clearAnimation();
+                m_currentIndex = -1;
+                syncSelection();
                 m_suppressZoomHud = true;
-                m_editDoc.load(frame, QString(), true);
+                {
+                    const QSignalBlocker blocker(m_editDoc);
+                    m_editDoc.load(frame, QString(), true);
+                }
                 m_mainStack->setCurrentWidget(m_imageStage);
                 m_imageViewport->setImage(frame, true);
                 m_imageViewport->setColorAdjustments(ColorAdjustments{});
                 m_suppressZoomHud = false;
                 setSideDrawer(SideDrawerMode::Editor);
-                ensureEditToolbarCreated()->syncImageSize(frame.size());
+                syncEditor();
                 updateToolbarState();
                 updateWindowTitleAndStatus();
                 showHud(QStringLiteral("已截取视频画面进入编辑"), 1200);
@@ -775,84 +804,130 @@ MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
 
 void MainWindow::overrideRenderModeForSession(RenderEngineMode mode) {
     m_sessionRenderOverride = mode;
+    if (m_imageViewport->renderEngineMode() == mode) return;
     m_imageViewport->setRenderEngineMode(mode);
     m_statusBackend->setText(m_imageViewport->activeBackendName());
 }
 
 void MainWindow::openInitialTarget(const QString& path) {
     if (path.isEmpty()) {
-        m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
-        updateToolbarState();
+        if (m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft)
+            m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
         return;
     }
-    QFileInfo fi(path);
-    if (!fi.exists()) {
-        m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
-        updateToolbarState();
-        return;
+    const QFileInfo fi(path);
+    if (fi.isDir()) openFolder(fi.absoluteFilePath());
+    else openFile(path);
+    if (AppConfig::instance().showFilmstripByDefault() && !m_filmstrip && !m_currentDir.isEmpty())
+        m_actFilmstrip->setChecked(true);
+}
+
+void MainWindow::cancelPendingRequests() {
+    if (m_imageCache) {
+        m_imageCache->cancelRequests(m_imageTokenTracker);
+        m_imageCache->cancelRequests(m_neighborTracker);
     }
-    if (fi.isDir()) {
-        openFolder(fi.absoluteFilePath());
-        return;
+    m_imageRequestToken = m_imageTokenTracker->load();
+    ++(*m_metadataToken);
+    m_loadingImage = false;
+    m_awaitingPaint = false;
+    m_openFirstAfterScan = false;
+}
+
+void MainWindow::resetDocument(bool keepPixels) {
+    if (m_mediaView) m_mediaView->releaseCurrentMedia();
+    if (m_animBar) m_animBar->clearAnimation();
+    m_isShowingProgressivePreview = false;
+    m_upgradeFailed = false;
+    m_isVideoSnapshotDraft = false;
+    m_protectMultiFrame = false;
+    m_openFirstAfterScan = false;
+    m_sourceStamp = {};
+    m_failedImagePath.clear();
+    m_lastDecoderUsed.clear();
+    m_lastFormatName.clear();
+    m_lastOriginalSize = {};
+    m_lastFrameCount = 1;
+    m_lastDecodeMs = -1;
+    ++(*m_metadataToken);
+    if (m_metadataPanel) m_metadataPanel->clear();
+
+    const QSignalBlocker blocker(m_editDoc);
+    if (m_editDoc.hasImage()) m_editDoc.clear();
+    m_imageViewport->resetInteraction();
+    if (m_editToolbar) {
+        m_editToolbar->resetToolToPan();
+        m_editToolbar->resetRotationPreview();
     }
+    m_imageViewport->setTool(m_actMagnifier->isChecked() ? CanvasTool::MagnifierPicker : CanvasTool::Pan);
+    m_imageViewport->setPreviewRotation(0);
+    m_imageViewport->setColorAdjustments({});
+    m_statusPixel->clear();
+    if (!keepPixels) {
+        m_imageViewport->setImage({}, false);
+        m_statusZoom->clear();
+    }
+}
 
-    // FAST PATH: decode Stage 1 (instant preview for >4K / Frame 0 for GIF, or full-res for <=4K)
-    // and upgrade seamlessly in background if needed!
-    const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
-    const MediaKind kind = MediaTypes::detectKind(absPath, false);
-    if (MediaTypes::isImageKind(kind)) {
-        m_currentFilePath = absPath;
-        m_currentDir = QDir::cleanPath(fi.absolutePath());
-        m_currentKind = kind;
-        m_isVideoSnapshotDraft = false;
-        const quint64 token = ++m_imageRequestToken;
-        m_imageTokenTracker->store(token, std::memory_order_release);
+void MainWindow::syncSelection() {
+    if (m_playlistPanel) m_playlistPanel->setActiveIndex(m_currentIndex);
+    if (m_filmstrip) m_filmstrip->setActiveIndex(m_currentIndex);
+}
 
-        if (auto cached = m_imageCache->get(absPath)) {
-            displayLoadedImage(*cached, true);
-        } else {
-            LoadedImage loaded = ImageLoader::loadFastFirstStage(absPath);
-            if (loaded.ok) {
-                if (!loaded.needsStage2Upgrade()) {
-                    m_imageCache->put(absPath, loaded);
-                }
-                displayLoadedImage(loaded, true);
-                if (loaded.needsStage2Upgrade()) {
-                    m_imageCache->requestStage2Upgrade(absPath, token, m_imageTokenTracker);
-                }
-            } else {
-                m_statusFile->setText(QStringLiteral("打开失败：%1").arg(loaded.errorMessage));
-                updateToolbarState();
-            }
-        }
-
-        QTimer::singleShot(0, this, [this, dir = m_currentDir, file = absPath]() {
-            if (AppConfig::instance().showFilmstripByDefault()) {
-                m_actFilmstrip->setChecked(true);
-            }
-            m_scanner.scanAsync(dir, file);
-        });
-    } else if (MediaTypes::isMediaPlaybackKind(kind)) {
-        openFile(absPath, true);
-        if (AppConfig::instance().showFilmstripByDefault()) {
-            m_actFilmstrip->setChecked(true);
-        }
-    } else {
-        m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
-        updateToolbarState();
+void MainWindow::preloadNeighbors() {
+    if (m_currentIndex >= 0 && !m_loadingImage && !m_isVideoSnapshotDraft &&
+        MediaTypes::isImageKind(m_currentKind)) {
+        m_imageCache->preloadNeighbors(m_files.entries(), m_currentIndex, 2, m_lastNavDirection, m_neighborTracker);
     }
 }
 
 void MainWindow::openFolder(const QString& dirPath) {
-    if (!confirmDiscardOrSaveEdits()) {
+    emit targetRequested();
+    if (!QFileInfo(dirPath).isDir() || !confirmDiscardOrSaveEdits()) {
+        emit contentFailed();
         return;
     }
-    m_currentDir = QDir::cleanPath(dirPath);
+    cancelPendingRequests();
+    resetDocument(false);
+    m_currentDir = QDir::cleanPath(QFileInfo(dirPath).absoluteFilePath());
     m_currentFilePath.clear();
-    m_isVideoSnapshotDraft = false;
+    m_currentKind = MediaKind::Unknown;
     m_currentIndex = -1;
+    m_files.resetDirectory();
+    syncSelection();
+    if (m_drawerMode == SideDrawerMode::Editor) setSideDrawer(SideDrawerMode::Hidden);
+    m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
+    updateToolbarState();
+    updateWindowTitleAndStatus();
     AppConfig::instance().setLastOpenDirectory(m_currentDir);
+    m_openFirstAfterScan = true;
     m_scanner.scanAsync(m_currentDir);
+}
+
+bool MainWindow::canOverwrite() const {
+    return !m_loadingImage && !m_isShowingProgressivePreview && !m_isVideoSnapshotDraft &&
+        !m_protectMultiFrame && m_editDoc.hasImage() && m_sourceStamp.valid() &&
+        !m_currentFilePath.isEmpty() && m_editDoc.sourcePath() == m_currentFilePath;
+}
+
+bool MainWindow::checkSourceVersion() {
+    if (!m_sourceStamp.valid() || FileStamp::read(m_currentFilePath) != m_sourceStamp) {
+        QMessageBox::warning(this, QStringLiteral("文件已更改"),
+                             QStringLiteral("源文件已在其他窗口或程序中修改，请另存副本或重新打开。"));
+        return false;
+    }
+    return true;
+}
+
+void MainWindow::syncEditor() {
+    if (!m_editToolbar) return;
+    m_editToolbar->setEnabled(m_editDoc.hasImage() && !m_loadingImage && !m_isShowingProgressivePreview);
+    if (m_editDoc.hasImage()) {
+        m_editToolbar->syncImageSize(m_editDoc.baseImage().size());
+        m_editToolbar->syncColorAdjustments(m_editDoc.liveColor());
+    }
+    m_editToolbar->syncUndoRedoState(m_editDoc.undoStack()->canUndo(), m_editDoc.undoStack()->canRedo(),
+                                     m_editDoc.isDirty(), canOverwrite());
 }
 
 bool MainWindow::confirmDiscardOrSaveEdits() {
@@ -869,12 +944,13 @@ bool MainWindow::confirmDiscardOrSaveEdits() {
 
     auto* btnSaveCopy = box.addButton(QStringLiteral("另存为副本"), QMessageBox::AcceptRole);
     QPushButton* btnOverwrite = nullptr;
-    if (!m_editDoc.sourcePath().isEmpty() && !m_isVideoSnapshotDraft) {
+    if (canOverwrite()) {
         btnOverwrite = box.addButton(QStringLiteral("覆盖原图"), QMessageBox::DestructiveRole);
     }
-    auto* btnDiscard = box.addButton(QStringLiteral("放弃修改"), QMessageBox::RejectRole);
-    auto* btnCancel = box.addButton(QStringLiteral("取消"), QMessageBox::NoRole);
+    auto* btnDiscard = box.addButton(QStringLiteral("放弃修改"), QMessageBox::DestructiveRole);
+    auto* btnCancel = box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
     box.setDefaultButton(btnSaveCopy);
+    box.setEscapeButton(btnCancel);
     box.exec();
 
     if (box.clickedButton() == btnCancel || !box.clickedButton()) {
@@ -884,201 +960,139 @@ bool MainWindow::confirmDiscardOrSaveEdits() {
         return actionSaveCopyAs();
     }
     if (btnOverwrite && box.clickedButton() == btnOverwrite) {
-        actionSaveOverwrite();
-        return !m_editDoc.isDirty();
+        return actionSaveOverwrite();
     }
-    Q_UNUSED(btnDiscard);
-    return true;
+    return box.clickedButton() == btnDiscard;
 }
 
-void MainWindow::openFile(const QString& filePath, bool triggerFolderScan) {
-    if (filePath.isEmpty()) {
+void MainWindow::openFile(QString filePath, bool triggerFolderScan, int knownRow) {
+    // Own the path across modal dialogs. A folder scan can replace the model while we wait.
+    if (filePath.isEmpty()) return;
+    if (triggerFolderScan || !m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) emit targetRequested();
+    QFileInfo fi(filePath);
+    const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
+    const MediaKind kind = MediaTypes::detectKind(absPath, false);
+    // The worker validates the file again. Avoid an extra stat on every known image row.
+    const bool knownImage = knownRow >= 0 && MediaTypes::isImageKind(kind) && !m_editDoc.isDirty();
+    if (kind == MediaKind::Unknown || (!knownImage && !fi.isFile())) {
+        syncSelection();
+        if (m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft)
+            m_mainStack->setCurrentWidget(ensureWelcomePageCreated());
+        statusBar()->showMessage(QStringLiteral("文件不可用或格式不支持：%1").arg(filePath), 3500);
+        emit contentFailed();
         return;
     }
     if (!confirmDiscardOrSaveEdits()) {
-        // Re-sync auxiliary selection lists if user canceled switching away
-        if (m_filmstrip && m_currentIndex >= 0) {
-            m_filmstrip->setActiveIndex(m_currentIndex);
-        }
-        if (m_playlistPanel && !m_currentFilePath.isEmpty()) {
-            m_playlistPanel->setActivePath(m_currentFilePath);
-        }
-        return;
-    }
-
-    QFileInfo fi(filePath);
-    if (!fi.exists() || !fi.isFile()) {
-        statusBar()->showMessage(QStringLiteral("文件不存在：%1").arg(filePath), 3000);
-        return;
-    }
-
-    const QString absPath = QDir::cleanPath(fi.absoluteFilePath());
-    const MediaKind kind = MediaTypes::detectKind(absPath, false);
-    if (kind == MediaKind::Unknown) {
-        QMessageBox::information(this, QStringLiteral("不支持的格式"),
-                                 QStringLiteral("Iris 暂不支持该文件格式：%1").arg(fi.fileName()));
+        emit contentFailed();
+        syncSelection();
         return;
     }
 
     const QString newDir = QDir::cleanPath(fi.absolutePath());
     const bool dirChanged = newDir.compare(m_currentDir, Qt::CaseInsensitive) != 0;
-
-    if (m_editToolbar) {
-        m_editToolbar->resetRotationPreview();
-    }
-    m_imageViewport->setPreviewRotation(0.0);
-
+    const bool image = MediaTypes::isImageKind(kind);
+    if (!image) cancelPendingRequests();
+    resetDocument(image && MediaTypes::isImageKind(m_currentKind));
     m_currentFilePath = absPath;
     m_currentDir = newDir;
     m_currentKind = kind;
-    m_isVideoSnapshotDraft = false;
+    m_awaitingPaint = true;
+    if (dirChanged) {
+        m_imageCache->cancelRequests(m_neighborTracker);
+        m_files.resetDirectory();
+    }
+    m_currentIndex = knownRow >= 0 && knownRow < m_files.rowCount() && m_files.entries().at(knownRow).filePath == absPath
+        ? knownRow : m_files.rowForPath(absPath);
     AppConfig::instance().setLastOpenDirectory(m_currentDir);
 
-    if (!dirChanged && !m_folderEntries.isEmpty()) {
-        const QString lower = absPath.toLower();
-        for (int i = 0; i < m_folderEntries.size(); ++i) {
-            if (m_folderEntries[i].filePath.toLower() == lower) {
-                m_currentIndex = i;
-                break;
-            }
-        }
-        if (m_playlistPanel) m_playlistPanel->setActivePath(absPath);
-        if (m_filmstrip) m_filmstrip->setActiveIndex(m_currentIndex);
-    }
-
-    if (MediaTypes::isImageKind(kind)) {
-        if (m_mediaView) {
-            m_mediaView->stopAndSaveProgress();
-        }
+    if (image) {
+        m_loadingImage = true;
         m_mainStack->setCurrentWidget(m_imageStage);
-        const quint64 token = ++m_imageRequestToken;
-        m_imageTokenTracker->store(token, std::memory_order_release);
-        if (auto cached = m_imageCache->get(absPath)) {
-            displayLoadedImage(*cached, true);
-            if (m_currentIndex >= 0) {
-                m_imageCache->preloadNeighbors(m_folderEntries, m_currentIndex, 2, m_lastNavDirection);
-            }
-        } else {
-            m_statusFile->setText(QStringLiteral("正在解码 %1...").arg(fi.fileName()));
-            m_imageCache->requestImage(absPath, token, m_imageTokenTracker);
+        // requestImage atomically switches subscriptions, including a possible in-flight preload.
+        const auto state = m_imageCache->requestImage(absPath, ++m_imageRequestToken, m_imageTokenTracker);
+        if (m_currentIndex < 0 || state == ImageCache::RequestState::Started) {
+            // A cold miss gets the decoder to itself until its first image is ready.
+            m_imageCache->cancelRequests(m_neighborTracker);
+        } else if (state == ImageCache::RequestState::Joined) {
+            m_imageCache->preloadNeighbors(m_files.entries(), m_currentIndex, 2, m_lastNavDirection, m_neighborTracker);
         }
-    } else if (MediaTypes::isMediaPlaybackKind(kind)) {
-        if (m_animBar) m_animBar->clearAnimation();
-        m_editDoc.clear();
-        if (m_drawerMode == SideDrawerMode::Editor) {
-            setSideDrawer(SideDrawerMode::Hidden);
+        if (m_loadingImage) {
+            syncEditor();
+            updateToolbarState();
+            updateWindowTitleAndStatus();
         }
+    } else {
+        m_sourceStamp = FileStamp::read(absPath);
+        if (m_drawerMode == SideDrawerMode::Editor) setSideDrawer(SideDrawerMode::Hidden);
         auto* player = ensureMediaPlayerCreated();
         m_mainStack->setCurrentWidget(player);
         player->setFullscreenMode(isFullScreen());
         player->openMedia(absPath, kind);
         m_lastDecoderUsed = QStringLiteral("Qt Multimedia (FFmpeg)");
-        m_lastDecodeMs = -1;
-        m_statusZoom->clear();
-        m_statusPixel->clear();
         updateToolbarState();
         updateWindowTitleAndStatus();
         refreshMetadataPanelIfVisible();
     }
+    syncSelection();
+    if (triggerFolderScan || dirChanged) m_scanner.scanAsync(m_currentDir, absPath);
+}
 
-    if (triggerFolderScan || dirChanged) {
-        m_scanner.scanAsync(m_currentDir, absPath);
-    }
+bool MainWindow::matchesRequest(const QString& path, quint64 token, const ImageCache::Tracker& owner) const {
+    return owner == m_imageTokenTracker && token == m_imageRequestToken && token == owner->load()
+        && path.compare(m_currentFilePath, Qt::CaseInsensitive) == 0
+        && MediaTypes::isImageKind(m_currentKind) && !m_isVideoSnapshotDraft && !m_editDoc.isDirty();
 }
 
 void MainWindow::displayLoadedImage(const LoadedImage& loaded, bool resetView) {
-    m_mainStack->setCurrentWidget(m_imageStage);
+    m_loadingImage = false;
+    m_upgradeFailed = false;
+    m_sourceStamp = loaded.stamp;
     m_lastDecoderUsed = loaded.decoderUsed;
     m_lastFormatName = loaded.formatName;
     m_lastOriginalSize = loaded.originalSize.isValid() ? loaded.originalSize : loaded.image.size();
-    m_lastFrameCount = std::max(loaded.totalFrameCount, static_cast<int>(loaded.frames.size()));
+    m_lastFrameCount = std::max(loaded.totalFrameCount, 1);
     m_lastDecodeMs = loaded.decodeTimeMs;
     m_isShowingProgressivePreview = loaded.isProgressivePreview;
+    m_protectMultiFrame = loaded.isAnimated() || m_lastFrameCount > 1;
 
-    if (m_editToolbar) {
-        m_editToolbar->resetToolToPan();
-        m_editToolbar->resetRotationPreview();
+    // A progressive preview is display-only. It is never an editable document.
+    if (!m_isShowingProgressivePreview) {
+        const QSignalBlocker blocker(m_editDoc);
+        m_editDoc.load(loaded.image, m_currentFilePath);
     }
-    m_imageViewport->setTool(m_actMagnifier->isChecked() ? CanvasTool::MagnifierPicker : CanvasTool::Pan);
-
     m_suppressZoomHud = true;
-    m_editDoc.load(loaded.image, loaded.filePath, false);
-    m_imageViewport->setImage(loaded.image, resetView);
-    m_imageViewport->setColorAdjustments(ColorAdjustments{});
+    if (resetView) m_imageViewport->setImage(loaded.image, true);
+    else m_imageViewport->upgradeImage(loaded.image);
     m_suppressZoomHud = false;
 
-    if (loaded.frames.size() > 1) {
+    if (loaded.isAnimated()) {
         m_currentKind = MediaKind::AnimatedImage;
-        ensureAnimBarCreated()->setAnimation(loaded.frames, loaded.frameDelaysMs);
-    } else if (m_animBar) {
-        m_animBar->clearAnimation();
+        ensureAnimBarCreated()->setAnimation(loaded, m_imageCache->memoryBudgetMB() * 1024LL * 1024 / 8);
     }
-
+    syncEditor();
     updateToolbarState();
     updateWindowTitleAndStatus();
     refreshMetadataPanelIfVisible();
+    emit imageDecoded(loaded.decodeTimeMs, m_isShowingProgressivePreview, loaded.cacheHit);
 }
 
-void MainWindow::onImageStage2Upgraded(const QString& path, const LoadedImage& fullLoaded, quint64 token) {
-    if (token != m_imageRequestToken || !fullLoaded.ok || m_isVideoSnapshotDraft) {
+void MainWindow::onImageStage2Upgraded(const QString& path, const LoadedImage& full, quint64 token,
+                                       const ImageCache::Tracker& owner) {
+    if (!m_isShowingProgressivePreview || !matchesRequest(path, token, owner)) return;
+    if (!full.ok || full.image.isNull() || full.isProgressivePreview || full.stamp != m_sourceStamp) {
+        m_upgradeFailed = true;
+        emit upgradeFailed();
+        statusBar()->showMessage(QStringLiteral("原图加载失败，当前仅供预览。按 E 重试或重新打开文件。"), 6000);
         return;
     }
-    if (QDir::cleanPath(path).compare(QDir::cleanPath(m_currentFilePath), Qt::CaseInsensitive) != 0) {
-        return;
-    }
-
-    if (fullLoaded.frames.size() > 1 && !m_editDoc.isDirty()) {
-        m_currentKind = MediaKind::AnimatedImage;
-        m_lastFrameCount = static_cast<int>(fullLoaded.frames.size());
-        m_lastDecoderUsed = fullLoaded.decoderUsed;
-        m_lastDecodeMs = fullLoaded.decodeTimeMs;
-        ensureAnimBarCreated()->setAnimation(fullLoaded.frames, fullLoaded.frameDelaysMs);
-        updateWindowTitleAndStatus();
-        refreshMetadataPanelIfVisible();
-        return;
-    }
-
-    if (m_isShowingProgressivePreview && !m_editDoc.isDirty()) {
-        m_isShowingProgressivePreview = false;
-        m_lastDecoderUsed = fullLoaded.decoderUsed;
-        m_lastOriginalSize = fullLoaded.originalSize.isValid() ? fullLoaded.originalSize : fullLoaded.image.size();
-        m_lastDecodeMs = fullLoaded.decodeTimeMs;
-
-        const bool wasFit = (m_imageViewport->currentFitMode() == FitMode::FitToWindow);
-        m_suppressZoomHud = true;
-        m_editDoc.load(fullLoaded.image, fullLoaded.filePath, false);
-        m_imageViewport->setImage(fullLoaded.image, wasFit, !wasFit);
-        m_suppressZoomHud = false;
-
-        updateWindowTitleAndStatus();
-        refreshMetadataPanelIfVisible();
-    }
-}
-
-void MainWindow::ensureFullResolutionLoadedForEdit() {
-    if (!m_isShowingProgressivePreview || m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) {
-        return;
-    }
-    LoadedImage full = ImageLoader::load(m_currentFilePath);
-    if (full.ok && !full.image.isNull()) {
-        m_imageCache->put(m_currentFilePath, full);
-        m_isShowingProgressivePreview = false;
-        m_lastDecoderUsed = full.decoderUsed;
-        m_lastOriginalSize = full.originalSize.isValid() ? full.originalSize : full.image.size();
-        m_lastDecodeMs = full.decodeTimeMs;
-        m_suppressZoomHud = true;
-        m_editDoc.load(full.image, full.filePath, false);
-        m_imageViewport->setImage(full.image, true);
-        m_suppressZoomHud = false;
-        updateWindowTitleAndStatus();
-    }
+    displayLoadedImage(full, false);
 }
 
 void MainWindow::refreshMetadataPanelIfVisible() {
     if (m_drawerMode != SideDrawerMode::Metadata || !m_metadataPanel) {
         return;
     }
-    if (MediaTypes::isImageKind(m_currentKind) && !m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft) {
+    if (!m_loadingImage && MediaTypes::isImageKind(m_currentKind) && !m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft) {
         requestAsyncMetadata(m_currentFilePath,
                              m_lastOriginalSize,
                              m_lastFrameCount,
@@ -1120,7 +1134,7 @@ void MainWindow::requestAsyncMetadata(const QString& filePath,
                     [self, alive, tokenPtr, meta = std::move(meta), decoderUsed, decodeMs, token]() {
                         if (self && alive->load(std::memory_order_acquire) &&
                             tokenPtr->load(std::memory_order_relaxed) == token &&
-                            self->m_metadataPanel) {
+                            self->m_drawerMode == SideDrawerMode::Metadata && self->m_metadataPanel) {
                             self->m_metadataPanel->showImageMetadata(meta, decoderUsed, decodeMs);
                         }
                     },
@@ -1129,45 +1143,38 @@ void MainWindow::requestAsyncMetadata(const QString& filePath,
         });
 }
 
-void MainWindow::navigateBy(int delta, bool respectShuffle) {
-    if (m_folderEntries.isEmpty()) {
-        return;
-    }
-    m_lastNavDirection = (delta >= 0) ? 1 : -1;
-
-    const MediaFilter activeFilter = m_playlistPanel ? m_playlistPanel->activeFilter() : MediaFilter::All;
-    QVector<int> eligible;
-    eligible.reserve(m_folderEntries.size());
-    for (int i = 0; i < m_folderEntries.size(); ++i) {
-        if (MediaTypes::matchesFilter(m_folderEntries[i].kind, activeFilter)) {
-            eligible.append(i);
+void MainWindow::navigateBy(int delta, bool autoAdvance) {
+    const auto* filter = m_playlistPanel ? &m_playlistPanel->filter() : nullptr;
+    const int count = filter ? filter->rowCount() : m_files.rowCount();
+    if (!count || !delta) return;
+    m_lastNavDirection = delta > 0 ? 1 : -1;
+    const int anchor = m_failedImagePath.isEmpty() ? m_currentIndex : m_files.rowForPath(m_failedImagePath);
+    const int current = filter ? filter->visibleRow(anchor) : anchor;
+    const auto source = [filter](int pos) { return filter ? filter->sourceRow(pos) : pos; };
+    int pos = current < 0 ? (delta > 0 ? 0 : count - 1) : ((current + delta) % count + count) % count;
+    if (autoAdvance) {
+        const bool shuffle = m_mediaView && m_mediaView->loopMode() == LoopMode::Shuffle;
+        int chosen = -1;
+        int candidates = 0;
+        for (int i = 0; i < count; ++i) {
+            const int candidate = (pos + i) % count;
+            if (!MediaTypes::isMediaPlaybackKind(m_files.entries().at(source(candidate)).kind)) continue;
+            if (!shuffle) { chosen = candidate; break; }
+            if (candidate != current && QRandomGenerator::global()->bounded(++candidates) == 0)
+                chosen = candidate;
         }
+        if (shuffle && chosen < 0) chosen = current;
+        if (chosen < 0) return;
+        pos = chosen;
     }
-    if (eligible.isEmpty()) {
-        return;
-    }
-
-    if (respectShuffle && m_mediaView && m_mediaView->loopMode() == LoopMode::Shuffle && eligible.size() > 1) {
-        int pick = eligible[QRandomGenerator::global()->bounded(eligible.size())];
-        if (pick == m_currentIndex) {
-            pick = eligible[(eligible.indexOf(pick) + 1) % eligible.size()];
-        }
-        openFile(m_folderEntries[pick].filePath, false);
-        return;
-    }
-
-    int pos = eligible.indexOf(m_currentIndex);
-    if (pos < 0) {
-        pos = 0;
-    } else {
-        const int n = eligible.size();
-        pos = ((pos + delta) % n + n) % n;
-    }
-    openFile(m_folderEntries[eligible[pos]].filePath, false);
+    const int row = source(pos);
+    if (!autoAdvance && row == m_currentIndex && !m_isVideoSnapshotDraft) return;
+    openFile(m_files.entries().at(row).filePath, false, row);
 }
 
 void MainWindow::setSideDrawer(SideDrawerMode mode) {
-    if (mode == SideDrawerMode::Editor && (!MediaTypes::isImageKind(m_currentKind) || !m_editDoc.hasImage())) {
+    const bool preparing = m_loadingImage || m_isShowingProgressivePreview;
+    if (mode == SideDrawerMode::Editor && !preparing && (!MediaTypes::isImageKind(m_currentKind) || !m_editDoc.hasImage())) {
         statusBar()->showMessage(QStringLiteral("请先打开图片，或在视频播放时点击「截图编辑」进入图片编辑器"), 3000);
         m_actEdit->setChecked(false);
         return;
@@ -1195,7 +1202,13 @@ void MainWindow::setSideDrawer(SideDrawerMode mode) {
 
     m_sideDrawer->setVisible(true);
     if (mode == SideDrawerMode::Editor) {
-        ensureFullResolutionLoadedForEdit();
+        if (preparing) {
+            statusBar()->showMessage(QStringLiteral("正在加载原图，完成后即可编辑。"), 2500);
+            if (m_upgradeFailed) {
+                m_upgradeFailed = false;
+                m_imageCache->requestStage2Upgrade(m_currentFilePath, m_imageRequestToken, m_imageTokenTracker);
+            }
+        }
         m_imageViewport->activateGpuOnDemandIfAuto();
         m_sideDrawer->setCurrentWidget(ensureEditToolbarCreated());
     } else if (mode == SideDrawerMode::Playlist) {
@@ -1240,14 +1253,18 @@ void MainWindow::actionOpenFileDialog() {
     }
 }
 
-void MainWindow::actionSaveOverwrite() {
-    if (!m_editDoc.hasImage()) {
-        return;
-    }
-    if (m_editDoc.sourcePath().isEmpty() || m_isVideoSnapshotDraft) {
-        actionSaveCopyAs();
-        return;
-    }
+QImage MainWindow::currentImageForExport() const {
+    if (m_loadingImage || m_isShowingProgressivePreview || !m_editDoc.hasImage()) return {};
+    if (m_animBar && m_animBar->hasAnimation()) return m_animBar->currentFrame();
+    return m_editDoc.composedImage();
+}
+
+bool MainWindow::actionSaveOverwrite() {
+    if (m_loadingImage || m_isShowingProgressivePreview || !m_editDoc.hasImage()) return false;
+    if (m_protectMultiFrame || m_isVideoSnapshotDraft) return actionSaveCopyAs();
+    if (!m_editDoc.isDirty()) return true; // Never re-encode an untouched lossy file.
+    if (!canOverwrite()) return actionSaveCopyAs();
+    if (!checkSourceVersion()) return false;
 
     const QString target = m_editDoc.sourcePath();
     if (AppConfig::instance().confirmBeforeOverwrite() && !m_editDoc.hasConfirmedOverwriteForCurrentFile()) {
@@ -1258,26 +1275,23 @@ void MainWindow::actionSaveOverwrite() {
                 .arg(QFileInfo(target).fileName()),
             QMessageBox::Yes | QMessageBox::No,
             QMessageBox::No);
-        if (ans != QMessageBox::Yes) {
-            return;
-        }
-        m_editDoc.setConfirmedOverwriteForCurrentFile(true);
+        if (ans != QMessageBox::Yes) return false;
     }
 
     const QImage finalImg = m_editDoc.composedImage();
     QString err;
-    if (!ImageProcessor::saveImage(finalImg, target, QString(), 94, &err)) {
+    if (!ImageProcessor::saveImage(finalImg, target, QString(), 94, &err, &m_sourceStamp)) {
         QMessageBox::warning(this, QStringLiteral("覆盖保存失败"), err);
-        return;
+        return false;
     }
 
-    m_editDoc.markSavedClean();
+    m_sourceStamp = FileStamp::read(target);
+    m_editDoc.setConfirmedOverwriteForCurrentFile(true);
+    m_editDoc.markSavedClean(finalImg);
     m_imageCache->invalidate(target);
-    if (m_filmstrip) {
-        m_filmstrip->refreshEntryThumbnail(target);
-    }
     showHud(QStringLiteral("已覆盖保存原图"), 1000);
     statusBar()->showMessage(QStringLiteral("已安全覆盖保存：%1").arg(QFileInfo(target).fileName()), 3500);
+    return true;
 }
 
 bool MainWindow::actionSaveCopyAs(const QImage& explicitImage, const QString& suggestedStem) {
@@ -1285,7 +1299,7 @@ bool MainWindow::actionSaveCopyAs(const QImage& explicitImage, const QString& su
     QString stem = suggestedStem;
     if (img.isNull()) {
         if (MediaTypes::isImageKind(m_currentKind) && m_editDoc.hasImage()) {
-            img = m_editDoc.composedImage();
+            img = currentImageForExport();
         } else if (m_currentKind == MediaKind::Video && m_mediaView) {
             img = m_mediaView->captureCurrentVideoFrame();
             if (stem.isEmpty() && !m_currentFilePath.isEmpty()) {
@@ -1322,6 +1336,15 @@ bool MainWindow::actionSaveCopyAs(const QImage& explicitImage, const QString& su
         return false;
     }
 
+    const QFileInfo destination(savePath);
+    if (!m_currentFilePath.isEmpty() &&
+        (destination.absoluteFilePath().compare(m_currentFilePath, Qt::CaseInsensitive) == 0 ||
+         (destination.exists() && destination.canonicalFilePath().compare(
+             QFileInfo(m_currentFilePath).canonicalFilePath(), Qt::CaseInsensitive) == 0))) {
+        QMessageBox::warning(this, QStringLiteral("另存副本"), QStringLiteral("请选择与原文件不同的路径。"));
+        return false;
+    }
+    const auto expected = FileStamp::read(savePath);
     int quality = 92;
     const QString ext = QFileInfo(savePath).suffix().toLower();
     if (ext == QStringLiteral("jpg") || ext == QStringLiteral("jpeg") || ext == QStringLiteral("webp")) {
@@ -1337,17 +1360,26 @@ bool MainWindow::actionSaveCopyAs(const QImage& explicitImage, const QString& su
     }
 
     QString err;
-    if (!ImageProcessor::saveImage(img, savePath, ext, quality, &err)) {
+    if (!ImageProcessor::saveImage(img, savePath, ext, quality, &err, &expected)) {
         QMessageBox::warning(this, QStringLiteral("保存失败"), err);
         return false;
     }
 
+    m_imageCache->invalidate(savePath);
     if (explicitImage.isNull() && MediaTypes::isImageKind(m_currentKind)) {
-        m_editDoc.markSavedClean();
+        m_editDoc.markSavedClean(img);
         if (m_isVideoSnapshotDraft) {
             m_isVideoSnapshotDraft = false;
-            m_editDoc.setSourcePath(savePath);
-            m_currentFilePath = savePath;
+            m_currentFilePath = destination.absoluteFilePath();
+            m_sourceStamp = FileStamp::read(m_currentFilePath);
+            m_editDoc.setSourcePath(m_currentFilePath);
+            if (m_currentDir.compare(destination.absolutePath(), Qt::CaseInsensitive) != 0) m_files.resetDirectory();
+            m_currentDir = destination.absolutePath();
+            m_currentIndex = m_files.rowForPath(m_currentFilePath);
+            m_lastOriginalSize = img.size();
+            m_lastFormatName = ext.toUpper();
+            syncSelection();
+            syncEditor();
             updateToolbarState();
             updateWindowTitleAndStatus();
         }
@@ -1363,7 +1395,7 @@ bool MainWindow::actionSaveCopyAs(const QImage& explicitImage, const QString& su
 
 void MainWindow::actionCopyCurrentImage() {
     if (MediaTypes::isImageKind(m_currentKind) && m_editDoc.hasImage()) {
-        FileOperations::copyImageToClipboard(m_editDoc.composedImage());
+        FileOperations::copyImageToClipboard(currentImageForExport());
         showHud(QStringLiteral("已复制图像到剪贴板"));
         statusBar()->showMessage(QStringLiteral("已复制当前图像到剪贴板"), 2500);
     } else if (m_currentKind == MediaKind::Video && m_mediaView) {
@@ -1377,7 +1409,7 @@ void MainWindow::actionCopyCurrentImage() {
 }
 
 void MainWindow::actionRenameCurrentFile() {
-    if (m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) {
+    if (m_loadingImage || m_isShowingProgressivePreview || m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) {
         return;
     }
     const QString oldPath = m_currentFilePath;
@@ -1394,6 +1426,9 @@ void MainWindow::actionRenameCurrentFile() {
         return;
     }
 
+    if (oldPath != m_currentFilePath || !checkSourceVersion()) return;
+    const bool wasAnimated = m_animBar && m_animBar->hasAnimation();
+    if (wasAnimated) m_animBar->clearAnimation();
     const bool isMediaPlayback = MediaTypes::isMediaPlaybackKind(m_currentKind);
     qint64 savedMediaPos = 0;
     qint64 savedMediaDur = 0;
@@ -1408,15 +1443,20 @@ void MainWindow::actionRenameCurrentFile() {
         if (m_mediaView && isMediaPlayback) {
             m_mediaView->openMedia(oldPath, m_currentKind);
         }
+        if (wasAnimated) openFile(oldPath, false);
         QMessageBox::warning(this, QStringLiteral("重命名失败"), err);
         return;
     }
 
+    cancelPendingRequests();
     m_imageCache->invalidate(oldPath);
+    m_imageCache->invalidate(newPath);
     m_currentFilePath = newPath;
-    if (m_currentIndex >= 0 && m_currentIndex < m_folderEntries.size()) {
-        m_folderEntries[m_currentIndex].filePath = newPath;
-        m_folderEntries[m_currentIndex].fileName = QFileInfo(newPath).fileName();
+    m_sourceStamp = FileStamp::read(newPath);
+    m_files.renameEntry(m_currentIndex, newPath);
+    if (wasAnimated) {
+        openFile(newPath);
+        return;
     }
     if (m_editDoc.hasImage()) {
         m_editDoc.setSourcePath(newPath);
@@ -1435,7 +1475,7 @@ void MainWindow::actionRenameCurrentFile() {
 }
 
 void MainWindow::actionDeleteCurrentFile() {
-    if (m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) {
+    if (m_loadingImage || m_isShowingProgressivePreview || m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) {
         return;
     }
     const QString target = m_currentFilePath;
@@ -1445,10 +1485,11 @@ void MainWindow::actionDeleteCurrentFile() {
         QStringLiteral("确定将以下文件移入系统回收站吗？\n%1").arg(QFileInfo(target).fileName()),
         QMessageBox::Yes | QMessageBox::No,
         QMessageBox::No);
-    if (ans != QMessageBox::Yes) {
-        return;
-    }
+    if (ans != QMessageBox::Yes || target != m_currentFilePath || !confirmDiscardOrSaveEdits() ||
+        target != m_currentFilePath || !checkSourceVersion()) return;
 
+    const bool wasAnimated = m_animBar && m_animBar->hasAnimation();
+    if (wasAnimated) m_animBar->clearAnimation();
     const bool isMediaPlayback = MediaTypes::isMediaPlaybackKind(m_currentKind);
     if (m_mediaView && isMediaPlayback) {
         m_mediaView->releaseCurrentMedia();
@@ -1459,36 +1500,23 @@ void MainWindow::actionDeleteCurrentFile() {
         if (m_mediaView && isMediaPlayback) {
             m_mediaView->openMedia(target, m_currentKind);
         }
+        if (wasAnimated) openFile(target, false);
         QMessageBox::warning(this, QStringLiteral("删除失败"), err);
         return;
     }
 
+    m_scanner.cancel();
+    cancelPendingRequests();
     m_imageCache->invalidate(target);
-    m_editDoc.clear();
-    if (m_animBar) m_animBar->clearAnimation();
-    if (m_editToolbar) m_editToolbar->resetRotationPreview();
-    m_imageViewport->setPreviewRotation(0.0);
-
-    QString nextPath;
-    int nextIdx = -1;
-    if (m_currentIndex >= 0 && m_currentIndex < m_folderEntries.size()) {
-        m_folderEntries.removeAt(m_currentIndex);
-        if (!m_folderEntries.isEmpty()) {
-            nextIdx = std::min(m_currentIndex, static_cast<int>(m_folderEntries.size()) - 1);
-            nextPath = m_folderEntries[nextIdx].filePath;
-        }
-    }
-
+    resetDocument(false);
+    m_files.removeEntry(m_currentIndex);
+    const int nextIdx = std::min(m_currentIndex, m_files.rowCount() - 1);
     m_currentFilePath.clear();
     m_currentKind = MediaKind::Unknown;
     m_currentIndex = -1;
-    m_isVideoSnapshotDraft = false;
-
-    if (m_playlistPanel) m_playlistPanel->setEntries(m_folderEntries, nextPath);
-    if (m_filmstrip) m_filmstrip->setEntries(m_folderEntries, nextIdx);
-
-    if (!nextPath.isEmpty()) {
-        openFile(nextPath, false);
+    syncSelection();
+    if (nextIdx >= 0) {
+        openFile(m_files.entries().at(nextIdx).filePath, false, nextIdx);
     } else {
         if (m_drawerMode == SideDrawerMode::Editor) {
             setSideDrawer(SideDrawerMode::Hidden);
@@ -1500,6 +1528,7 @@ void MainWindow::actionDeleteCurrentFile() {
         updateToolbarState();
         updateWindowTitleAndStatus();
     }
+    m_scanner.scanAsync(m_currentDir, m_currentFilePath);
     statusBar()->showMessage(QStringLiteral("已移入回收站：%1").arg(QFileInfo(target).fileName()), 3000);
 }
 
@@ -1548,13 +1577,16 @@ void MainWindow::updateWindowTitleAndStatus() {
         : QFileInfo(m_currentFilePath).fileName();
 
     QString posStr;
-    if (!m_isVideoSnapshotDraft && m_currentIndex >= 0 && !m_folderEntries.isEmpty()) {
-        posStr = QStringLiteral(" (%1/%2)").arg(m_currentIndex + 1).arg(m_folderEntries.size());
+    if (!m_isVideoSnapshotDraft && m_currentIndex >= 0 && !m_files.entries().isEmpty()) {
+        posStr = QStringLiteral(" (%1/%2)").arg(m_currentIndex + 1).arg(m_files.entries().size());
     }
 
     setWindowTitle(QStringLiteral("%1%2%3 — Iris 轻影").arg(dirtyMark, name, posStr));
 
-    if (MediaTypes::isImageKind(m_currentKind) && m_editDoc.hasImage()) {
+    if (m_loadingImage) {
+        m_statusFile->setText(QStringLiteral("正在解码 %1...").arg(name));
+        m_statusPerf->clear();
+    } else if (MediaTypes::isImageKind(m_currentKind) && (m_editDoc.hasImage() || m_isShowingProgressivePreview)) {
         const QSize sz = (m_isShowingProgressivePreview && m_lastOriginalSize.isValid())
             ? m_lastOriginalSize
             : m_editDoc.baseImage().size();
@@ -1562,6 +1594,7 @@ void MainWindow::updateWindowTitleAndStatus() {
                                   .arg(dirtyMark, name)
                                   .arg(sz.width())
                                   .arg(sz.height()));
+        if (m_isShowingProgressivePreview) m_statusFile->setText(m_statusFile->text() + QStringLiteral("  (预览)"));
         if (m_lastDecodeMs >= 0 && !m_isVideoSnapshotDraft) {
             m_statusPerf->setText(QStringLiteral("解码 %1 ms [%2]").arg(m_lastDecodeMs).arg(m_lastDecoderUsed));
         } else {
@@ -1653,7 +1686,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
 
     if (mods == Qt::NoModifier) {
         if (key == Qt::Key_E) {
-            setSideDrawer(m_drawerMode == SideDrawerMode::Editor ? SideDrawerMode::Hidden : SideDrawerMode::Editor);
+            setSideDrawer(m_drawerMode == SideDrawerMode::Editor && !m_upgradeFailed ? SideDrawerMode::Hidden : SideDrawerMode::Editor);
             return;
         }
         if (key == Qt::Key_L) {
@@ -1664,7 +1697,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
             setSideDrawer(m_drawerMode == SideDrawerMode::Metadata ? SideDrawerMode::Hidden : SideDrawerMode::Metadata);
             return;
         }
-        if (key == Qt::Key_B && !m_folderEntries.isEmpty()) {
+        if (key == Qt::Key_B && !m_files.entries().isEmpty()) {
             m_actFilmstrip->toggle();
             return;
         }
@@ -1681,9 +1714,10 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
         if (key == Qt::Key_Up) { m_mediaView->adjustVolumePercent(5); return; }
         if (key == Qt::Key_Down) { m_mediaView->adjustVolumePercent(-5); return; }
         if (key == Qt::Key_M) { m_mediaView->toggleMute(); return; }
-    } else if (MediaTypes::isImageKind(m_currentKind) && m_editDoc.hasImage()) {
+    } else if (MediaTypes::isImageKind(m_currentKind) || m_files.rowCount() > 0) {
         if (key == Qt::Key_Left) { navigateBy(-1); return; }
         if (key == Qt::Key_Right) { navigateBy(1); return; }
+        if (!m_editDoc.hasImage() && !m_isShowingProgressivePreview) return;
         if (key == Qt::Key_Space && m_animBar && m_animBar->hasAnimation()) { m_animBar->togglePlayPause(); return; }
         if (key == Qt::Key_Plus || key == Qt::Key_Equal || key == Qt::Key_Up) { m_imageViewport->zoomIn(); return; }
         if (key == Qt::Key_Minus || key == Qt::Key_Down) { m_imageViewport->zoomOut(); return; }
@@ -1715,6 +1749,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     if (m_mediaView) {
         m_mediaView->stopAndSaveProgress();
     }
+    cancelPendingRequests();
+    m_scanner.cancel();
     AppConfig::instance().save();
     QMainWindow::closeEvent(event);
 }

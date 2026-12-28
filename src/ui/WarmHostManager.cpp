@@ -2,9 +2,11 @@
 
 #include "core/AppVersion.h"
 #include "core/IrisRegistrySpec.h"
+#include "core/HostPipe.h"
 #include "core/UpdateChecker.h"
 #include "core/WinIntegration.h"
 #include "ui/MainWindow.h"
+#include "ui/LaunchMetrics.h"
 #include "ui/SettingsDialog.h"
 #include "ui/ThemeManager.h"
 #include "ui/UpdateDialog.h"
@@ -12,6 +14,7 @@
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFile>
 #include <QIcon>
 #include <QImageReader>
@@ -25,6 +28,7 @@
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <QWinEventNotifier>
 #endif
 
 namespace iris {
@@ -38,6 +42,19 @@ WarmHostManager::WarmHostManager(QObject* parent)
     , m_sharedCache(this) {
     m_sharedCache.setMemoryBudgetMB(AppConfig::instance().cacheBudgetMB());
 
+#ifdef Q_OS_WIN
+    // A per-process signal lets the matching uninstaller use the same close path as the tray menu.
+    const auto id = std::to_wstring(GetCurrentProcessId());
+    m_exitRequest = CreateEventW(nullptr, FALSE, FALSE, (regspec::kExitEvent + id).c_str());
+    m_exitDeclined = CreateEventW(nullptr, FALSE, FALSE, (regspec::kExitDeclined + id).c_str());
+    if (m_exitRequest) {
+        auto* notifier = new QWinEventNotifier(m_exitRequest, this);
+        connect(notifier, &QWinEventNotifier::activated, this, [this] {
+            if (!m_quitting && !QApplication::activeModalWidget()) quitCompletely();
+            if (!m_quitting && m_exitDeclined) SetEvent(m_exitDeclined);
+        });
+    }
+#endif
     m_standbyTimer = new QTimer(this);
     m_standbyTimer->setSingleShot(true);
     connect(m_standbyTimer, &QTimer::timeout, this, &WarmHostManager::ensureStandbyWindowNow);
@@ -65,6 +82,9 @@ WarmHostManager::~WarmHostManager() {
     teardownTrayIcon();
     WinIntegration::setBurstHighPriority(false);
 #ifdef Q_OS_WIN
+    if (auto* notifier = findChild<QWinEventNotifier*>(Qt::FindDirectChildrenOnly)) delete notifier;
+    if (m_exitRequest) CloseHandle(m_exitRequest);
+    if (m_exitDeclined) CloseHandle(m_exitDeclined);
     if (m_hostMutex) {
         CloseHandle(static_cast<HANDLE>(m_hostMutex));
         m_hostMutex = nullptr;
@@ -101,14 +121,7 @@ void WarmHostManager::triggerBurstPriority() {
 void WarmHostManager::syncResidentConfiguration() {
     auto& cfg = AppConfig::instance();
     m_sharedCache.setMemoryBudgetMB(cfg.cacheBudgetMB());
-
-    // Keep Windows auto-start registry synced with user choice (never auto-start if resident mode is OFF)
     const bool wantResident = cfg.keepResidentInBackground();
-    const bool wantAutoStart = wantResident && cfg.autoStartInBackground();
-    if (WinIntegration::isBackgroundAutoStartEnabled() != wantAutoStart) {
-        WinIntegration::setBackgroundAutoStartEnabled(
-            wantAutoStart, QCoreApplication::applicationFilePath());
-    }
 
     if (!m_ownsHostRole) {
         if (wantResident && tryAcquireHostRole()) {
@@ -256,8 +269,8 @@ void WarmHostManager::ensureStandbyWindowNow() {
     if (!m_residentActive || m_quitting || m_standbyWindow) {
         return;
     }
-    // Pre-build & pre-polish 1 lightweight hidden MainWindow (deferWelcomePage=true skips SVG welcome page)
-    auto* win = new MainWindow(std::nullopt, true, &m_sharedCache);
+    // The welcome page stays lazy until a targetless open.
+    auto* win = new MainWindow(std::nullopt, {}, &m_sharedCache);
     win->setAttribute(Qt::WA_DeleteOnClose, true);
     win->ensurePolished();
     m_standbyWindow = win;
@@ -282,6 +295,8 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
                                               quint64 launcherStartTickMs,
                                               const QString& warmLogPath,
                                               bool allowReuseExisting) {
+    QElapsedTimer timer;
+    if (!warmLogPath.isEmpty()) timer.start();
     triggerBurstPriority();
     m_trimTimer->stop();
 
@@ -292,9 +307,9 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
         }
     }
 
-    const bool reuse = allowReuseExisting &&
+    const bool reuse = allowReuseExisting && !m_quitting && !QApplication::activeModalWidget() &&
                        !AppConfig::instance().multiWindowOnOpen() &&
-                       !m_activeWindows.isEmpty();
+                       !m_activeWindows.isEmpty() && m_activeWindows.last()->isVisible();
 
     MainWindow* win = nullptr;
     bool fromStandby = false;
@@ -304,11 +319,6 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
         if (sessionOverride.has_value()) {
             win->overrideRenderModeForSession(*sessionOverride);
         }
-        if (!targetPath.isEmpty()) {
-            win->openInitialTarget(targetPath);
-        }
-        win->show();
-        WinIntegration::bringWindowToForeground(win);
     } else {
         if (m_standbyWindow) {
             win = m_standbyWindow.data();
@@ -318,7 +328,7 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
                 win->overrideRenderModeForSession(*sessionOverride);
             }
         } else {
-            win = new MainWindow(sessionOverride, !targetPath.isEmpty(), &m_sharedCache);
+            win = new MainWindow(sessionOverride, targetPath, &m_sharedCache);
             win->setAttribute(Qt::WA_DeleteOnClose, true);
         }
 
@@ -328,33 +338,18 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
             onVisibleWindowClosed(win);
         });
 
-        win->openInitialTarget(targetPath);
-        win->show();
-        WinIntegration::bringWindowToForeground(win);
-
-        if (m_residentActive) {
-            scheduleStandbyReplenish(350);
-        }
+        if (m_residentActive) scheduleStandbyReplenish(350);
     }
 
+    LaunchMetrics* log = nullptr;
     if (!warmLogPath.isEmpty()) {
-        QTimer::singleShot(0, win, [warmLogPath, launcherStartTickMs, fromStandby]() {
-#ifdef Q_OS_WIN
-            const quint64 nowMs = static_cast<quint64>(GetTickCount64());
-            const quint64 elapsed = (launcherStartTickMs > 0 && nowMs >= launcherStartTickMs)
-                ? (nowMs - launcherStartTickMs)
-                : 0;
-#else
-            const quint64 elapsed = 0;
-#endif
-            QFile f(warmLogPath);
-            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-                QTextStream out(&f);
-                out << "warmLaunchTotalMs=" << elapsed << "\n"
-                    << "usedStandbyWindow=" << (fromStandby ? 1 : 0) << "\n";
-            }
-        });
+        log = new LaunchMetrics(win, warmLogPath, timer, false);
+        log->setWarmStart(launcherStartTickMs, fromStandby);
     }
+    if (!reuse || !targetPath.isEmpty()) win->openInitialTarget(targetPath);
+    if (log) log->opened(targetPath.isEmpty());
+    win->show();
+    WinIntegration::bringWindowToForeground(win);
 
     return win;
 }
@@ -388,6 +383,11 @@ void WarmHostManager::onVisibleWindowClosed(MainWindow* win) {
 
 void WarmHostManager::broadcastSettingsChanged() {
     auto& cfg = AppConfig::instance();
+    // An independent portable copy must not change another installation's
+    // startup registration just because it was launched.
+    const bool wantAutoStart = cfg.keepResidentInBackground() && cfg.autoStartInBackground();
+    if (WinIntegration::isBackgroundAutoStartEnabled() != wantAutoStart)
+        WinIntegration::setBackgroundAutoStartEnabled(wantAutoStart, QCoreApplication::applicationFilePath());
     ThemeManager::instance().applyTheme(cfg.themeMode());
     m_sharedCache.setMemoryBudgetMB(cfg.cacheBudgetMB());
 
@@ -466,101 +466,78 @@ void WarmHostManager::pipeServerLoop() {
         return;
     }
 
+    QStringList recentRequests;
+    // Reuse the same instance between clients. Closing the last server handle
+    // briefly removes the pipe name, losing an immediate retry or double-click.
+    HANDLE pipe = INVALID_HANDLE_VALUE;
     while (m_pipeRunning.load(std::memory_order_acquire)) {
-        HANDLE hPipe = CreateNamedPipeW(
-            regspec::kWarmHostPipeName,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            4096,
-            4096,
-            0,
-            nullptr);
-        if (hPipe == INVALID_HANDLE_VALUE) {
-            Sleep(50);
-            continue;
+        if (pipe == INVALID_HANDLE_VALUE) {
+            pipe = CreateNamedPipeW(
+                regspec::kWarmHostPipeName, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, nullptr);
+            if (pipe == INVALID_HANDLE_VALUE) {
+                if (WaitForSingleObject(hStop, 50) == WAIT_OBJECT_0) break;
+                continue;
+            }
         }
-
         ResetEvent(hIoEvent);
-        OVERLAPPED ov{};
-        ov.hEvent = hIoEvent;
-
-        BOOL connected = ConnectNamedPipe(hPipe, &ov);
+        OVERLAPPED io{};
+        io.hEvent = hIoEvent;
+        bool connected = ConnectNamedPipe(pipe, &io) != FALSE;
         if (!connected) {
             const DWORD err = GetLastError();
-            if (err == ERROR_IO_PENDING) {
-                HANDLE waits[2] = {hStop, hIoEvent};
-                const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-                if (wr != WAIT_OBJECT_0 + 1) {
-                    CancelIoEx(hPipe, &ov);
-                    CloseHandle(hPipe);
-                    break;
-                }
-                DWORD dummy = 0;
-                connected = GetOverlappedResult(hPipe, &ov, &dummy, FALSE);
-            } else if (err == ERROR_PIPE_CONNECTED) {
-                connected = TRUE;
-            }
+            DWORD dummy = 0;
+            connected = err == ERROR_PIPE_CONNECTED ||
+                (err == ERROR_IO_PENDING && ipc::complete(pipe, io, dummy, INFINITE, hStop));
         }
-
-        if (connected && m_pipeRunning.load(std::memory_order_acquire)) {
-            char buf[4096] = {};
-            DWORD readBytes = 0;
-            ResetEvent(hIoEvent);
-            OVERLAPPED rOv{};
-            rOv.hEvent = hIoEvent;
-            BOOL rOk = ReadFile(hPipe, buf, sizeof(buf) - 1, &readBytes, &rOv);
-            if (!rOk && GetLastError() == ERROR_IO_PENDING) {
-                HANDLE waits[2] = {hStop, hIoEvent};
-                if (WaitForMultipleObjects(2, waits, FALSE, 1000) == WAIT_OBJECT_0 + 1) {
-                    rOk = GetOverlappedResult(hPipe, &rOv, &readBytes, FALSE);
+        std::string line;
+        if (connected && ipc::readLine(pipe, hIoEvent, line, ipc::kMaxRequest, 1000, hStop)) {
+            const auto bytes = QByteArray::fromRawData(line.data(), qsizetype(line.size()));
+            const auto parts = bytes.isValidUtf8() && !bytes.contains('\0') && !bytes.contains('\r')
+                ? QString::fromUtf8(bytes).split(QLatin1Char('\t')) : QStringList{};
+            bool validTick = false;
+            const quint64 tick = parts.value(2).toULongLong(&validTick);
+            const auto mode = parts.value(1);
+            const auto log = parts.value(3);
+            const auto target = parts.value(4);
+            const auto pid = parts.value(5).toUInt();
+            const bool valid = (parts.size() == 5 || (parts.size() == 6 && pid)) &&
+                parts.first() == QStringLiteral("OPEN") && validTick &&
+                (mode == QStringLiteral("auto") || mode == QStringLiteral("cpu") || mode == QStringLiteral("gpu")) &&
+                (log.isEmpty() || QDir::isAbsolutePath(log)) && (target.isEmpty() || QDir::isAbsolutePath(target));
+            bool accepted = false;
+            if (valid && m_pipeRunning && !m_quitting) {
+                const auto id = QString::number(tick) + QLatin1Char('/') + QString::number(pid);
+                if (pid && recentRequests.contains(id)) {
+                    accepted = true;
                 } else {
-                    CancelIoEx(hPipe, &rOv);
-                }
-            }
-
-            if (rOk && readBytes > 0) {
-                const QString line = QString::fromUtf8(buf, static_cast<int>(readBytes)).trimmed();
-                // Send immediate OK ack so Iris.exe launcher exits in < 1 ms
-                static const char kAck[] = "OK\n";
-                DWORD written = 0;
-                ResetEvent(hIoEvent);
-                OVERLAPPED wOv{};
-                wOv.hEvent = hIoEvent;
-                if (!WriteFile(hPipe, kAck, sizeof(kAck) - 1, &written, &wOv) &&
-                    GetLastError() == ERROR_IO_PENDING) {
-                    WaitForSingleObject(hIoEvent, 500);
-                }
-
-                // Parse protocol: OPEN\t<render>\t<startTickMs>\t<warmLogPath>\t<absTargetPath>
-                const QStringList parts = line.split(QLatin1Char('\t'));
-                if (!parts.isEmpty() && parts[0] == QStringLiteral("OPEN")) {
                     std::optional<RenderEngineMode> overrideMode;
-                    if (parts.size() >= 2) {
-                        if (parts[1] == QStringLiteral("cpu")) overrideMode = RenderEngineMode::CpuSoftware;
-                        else if (parts[1] == QStringLiteral("gpu")) overrideMode = RenderEngineMode::GpuOpenGL;
-                    }
-                    const quint64 startTick = (parts.size() >= 3) ? parts[2].toULongLong() : 0;
-                    const QString warmLog = (parts.size() >= 4) ? parts[3] : QString();
-                    const QString target = (parts.size() >= 5) ? parts[4] : QString();
-
-                    if (auto* app = QCoreApplication::instance()) {
-                        QMetaObject::invokeMethod(
-                            app,
-                            [this, target, overrideMode, startTick, warmLog]() {
-                                if (!m_quitting) {
-                                    openTargetWindow(target, overrideMode, startTick, warmLog, true);
-                                }
-                            },
-                            Qt::QueuedConnection);
+                    if (mode == QStringLiteral("cpu")) overrideMode = RenderEngineMode::CpuSoftware;
+                    if (mode == QStringLiteral("gpu")) overrideMode = RenderEngineMode::GpuOpenGL;
+                    accepted = QMetaObject::invokeMethod(this, [this, target, overrideMode, tick, log] {
+                        if (!m_quitting) openTargetWindow(target, overrideMode, tick, log, true);
+                    }, Qt::QueuedConnection);
+                    if (pid && accepted) {
+                        recentRequests.append(id);
+                        if (recentRequests.size() > 64) recentRequests.removeFirst();
                     }
                 }
             }
-            DisconnectNamedPipe(hPipe);
+            if (ipc::send(pipe, hIoEvent, accepted ? "OK\n" : "ERROR\n", 250, hStop)) {
+                // Wait for the launcher to close after reading the acknowledgment.
+                // DisconnectNamedPipe alone would discard any bytes still buffered.
+                std::string ignored;
+                ipc::readLine(pipe, hIoEvent, ignored, 16, 150, hStop);
+            }
         }
-        CloseHandle(hPipe);
+        if (!connected || !DisconnectNamedPipe(pipe)) {
+            CloseHandle(pipe);
+            pipe = INVALID_HANDLE_VALUE;
+        }
     }
 
+    if (pipe != INVALID_HANDLE_VALUE) CloseHandle(pipe);
     CloseHandle(hIoEvent);
 #endif
 }

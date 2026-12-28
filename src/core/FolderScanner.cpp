@@ -33,7 +33,9 @@ MediaEntry FolderScanner::makeEntry(const QString& filePath) {
     return entry;
 }
 
-QVector<MediaEntry> FolderScanner::scanDirectorySync(const QString& dirPath) {
+static QVector<MediaEntry> scanDirectory(const QString& dirPath,
+                                          const std::atomic<quint64>* generation, quint64 expected) {
+    const auto canceled = [&]() { return generation && generation->load(std::memory_order_relaxed) != expected; };
     QVector<MediaEntry> results;
     QDir dir(dirPath);
     if (!dir.exists()) {
@@ -42,6 +44,7 @@ QVector<MediaEntry> FolderScanner::scanDirectorySync(const QString& dirPath) {
 
     QDirIterator it(dirPath, QDir::Files | QDir::Readable | QDir::NoDotAndDotDot);
     while (it.hasNext()) {
+        if (canceled()) return {};
         const QString fullPath = it.next();
         const MediaKind kind = MediaTypes::detectKind(fullPath, false);
         if (kind == MediaKind::Unknown) {
@@ -57,6 +60,7 @@ QVector<MediaEntry> FolderScanner::scanDirectorySync(const QString& dirPath) {
         results.append(std::move(entry));
     }
 
+    if (canceled()) return {};
     QCollator collator;
     collator.setNumericMode(true);
     collator.setCaseSensitivity(Qt::CaseInsensitive);
@@ -69,6 +73,10 @@ QVector<MediaEntry> FolderScanner::scanDirectorySync(const QString& dirPath) {
     });
 
     return results;
+}
+
+QVector<MediaEntry> FolderScanner::scanDirectorySync(const QString& dirPath) {
+    return scanDirectory(dirPath, nullptr, 0);
 }
 
 void FolderScanner::cancel() {
@@ -90,28 +98,26 @@ void FolderScanner::scanAsync(const QString& dirPath, const QString& focusFilePa
         if (!alive->load(std::memory_order_acquire) || genToken->load(std::memory_order_relaxed) != gen) {
             return;
         }
-        QVector<MediaEntry> entries = scanDirectorySync(cleanDir);
+        QVector<MediaEntry> entries = scanDirectory(cleanDir, genToken.get(), gen);
         if (!alive->load(std::memory_order_acquire) || genToken->load(std::memory_order_relaxed) != gen) {
             return;
         }
 
-        int focusIdx = -1;
-        if (!cleanFocus.isEmpty()) {
-            for (int i = 0; i < entries.size(); ++i) {
-                if (entries[i].filePath.toLower() == cleanFocus) {
-                    focusIdx = i;
-                    break;
-                }
-            }
+        PathIndex paths;
+        paths.reserve(entries.size());
+        for (int i = 0; i < entries.size(); ++i) {
+            if (genToken->load(std::memory_order_relaxed) != gen) return;
+            paths.insert(entries.at(i).filePath.toLower(), i);
         }
+        const int focusIdx = paths.value(cleanFocus, -1);
 
         if (auto* app = QCoreApplication::instance()) {
             QMetaObject::invokeMethod(
                 app,
-                [self, alive, genToken, cleanDir, entries = std::move(entries), focusIdx, gen]() {
+                [self, alive, genToken, cleanDir, entries = std::move(entries), paths = std::move(paths), focusIdx, gen]() {
                     if (self && alive->load(std::memory_order_acquire) &&
                         genToken->load(std::memory_order_relaxed) == gen) {
-                        emit self->scanFinished(cleanDir, entries, focusIdx, gen);
+                        emit self->scanFinished(cleanDir, entries, focusIdx, gen, paths);
                     }
                 },
                 Qt::QueuedConnection);

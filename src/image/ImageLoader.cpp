@@ -8,7 +8,9 @@
 #include <QImageReader>
 #include <QPainter>
 #include <QSvgRenderer>
+#include <QtEndian>
 #include <algorithm>
+#include <utility>
 
 namespace iris {
 
@@ -29,10 +31,9 @@ QImage normalizeForFastDisplay(QImage img) {
     if (fmt == QImage::Format_RGB32 || fmt == QImage::Format_ARGB32_Premultiplied) {
         return img;
     }
-    if (!img.hasAlphaChannel()) {
-        return img.convertToFormat(QImage::Format_RGB32);
-    }
-    return img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    const auto display = img.hasAlphaChannel() ? QImage::Format_ARGB32_Premultiplied : QImage::Format_RGB32;
+    // Give Qt ownership so it can premultiply a decoded ARGB buffer in place.
+    return std::move(img).convertToFormat(display);
 }
 
 bool isHugeDimensions(const QSize& sz) {
@@ -78,7 +79,116 @@ LoadedImage loadSvg(const QString& filePath, QElapsedTimer& timer) {
     p.end();
 
     out.image = std::move(img);
-    out.ok = true;
+    out.ok = !out.image.isNull();
+    out.decodeTimeMs = timer.elapsed();
+    return out;
+}
+
+} // namespace
+
+namespace {
+
+// A static PNG plugin can decode the default frame of an animated PNG. Inspect
+// chunk headers on the already open device so editing it cannot flatten the source.
+// acTL precedes the first IDAT. Skip ancillary data without copying it.
+int pngFrameCount(QIODevice* input, const std::atomic<bool>* cancel) {
+    if (!input || input->isSequential() || !input->isOpen()) return 1;
+    const qint64 originalPos = input->pos();
+    const qint64 length = input->size();
+    int count = 1;
+    char header[8];
+    for (qint64 offset = 8; offset <= length - 12 && input->seek(offset) && input->read(header, 8) == 8; ) {
+        const auto size = qFromBigEndian<quint32>(header);
+        const QByteArrayView type(header + 4, 4);
+        if (type == "IDAT" || type == "IEND") break;
+        if (type == "acTL" && size == 8) {
+            if (input->read(header, 4) == 4) {
+                count = int(std::clamp<quint32>(qFromBigEndian<quint32>(header), 1, INT_MAX));
+            }
+            break;
+        }
+        if ((cancel && cancel->load()) || size > INT_MAX || offset > length - size - 12) break;
+        offset += qint64(size) + 12;
+    }
+    input->seek(originalPos);
+    return count;
+}
+
+LoadedImage decodeImage(const QString& path, int previewLimit, const std::atomic<bool>* cancel) {
+    QElapsedTimer timer;
+    timer.start();
+    LoadedImage out;
+    out.filePath = path;
+    if (cancel && cancel->load()) return out;
+    const QFileInfo fi(path);
+    if (!fi.isFile()) {
+        out.errorMessage = QStringLiteral("文件不存在或无法访问：%1").arg(path);
+        return out;
+    }
+    const QString ext = fi.suffix().toLower();
+    out.formatName = ext.toUpper();
+    if (ext == QStringLiteral("svg") || ext == QStringLiteral("svgz")) return loadSvg(path, timer);
+
+    const bool useWic = ext == QStringLiteral("heic") || ext == QStringLiteral("heif") ||
+                        ext == QStringLiteral("hif") || ext == QStringLiteral("avif");
+    if (!useWic) {
+        QImageReader reader(path);
+        reader.setAutoTransform(true);
+        if (reader.canRead()) {
+            const QByteArray fmt = reader.format().toLower();
+            if (!fmt.isEmpty()) out.formatName = QString::fromLatin1(fmt).toUpper();
+            const bool animationCodec = reader.supportsAnimation();
+            if (animationCodec || fmt == "tiff" || fmt == "tif" || fmt == "ico") {
+                out.totalFrameCount = std::max(1, reader.imageCount());
+            }
+            out.animated = animationCodec && out.totalFrameCount > 1;
+            if (fmt == "png" && !out.animated) out.totalFrameCount = pngFrameCount(reader.device(), cancel);
+            const QSize size = reader.size();
+            // Qt PNG requires a full inflate before scaling. Avoid decoding it twice.
+            // JPEG is worth scaling once a native half-size decode fits the preview.
+            const int longest = std::max(size.width(), size.height());
+            const bool jpeg = fmt == "jpeg" || fmt == "jpg";
+            if (previewLimit && !out.animated && isHugeDimensions(size) &&
+                ((jpeg && longest >= 2 * previewLimit) || fmt == "webp")) {
+                const QSize target = size.scaled(previewLimit, previewLimit, Qt::KeepAspectRatio);
+                if (!target.isEmpty() && longest > previewLimit) reader.setScaledSize(target);
+            }
+            if (cancel && cancel->load()) return out;
+            QImage image = reader.read();
+            if (!image.isNull()) {
+                out.isProgressivePreview = !reader.scaledSize().isEmpty() &&
+                                           std::max(image.width(), image.height()) < longest;
+                out.originalSize = out.isProgressivePreview ? size : image.size();
+                if (out.isProgressivePreview && (image.width() > image.height()) != (size.width() > size.height())) {
+                    out.originalSize.transpose();
+                }
+                if (out.animated) out.firstDelayMs = std::max(20, reader.nextImageDelay());
+                out.image = normalizeForFastDisplay(std::move(image));
+                out.decoderUsed = out.animated ? QStringLiteral("Qt (首帧快显)") :
+                                  out.isProgressivePreview ? QStringLiteral("Qt (快速预览)") : QStringLiteral("Qt");
+                out.ok = !out.image.isNull();
+                out.decodeTimeMs = timer.elapsed();
+                return out;
+            }
+        }
+    }
+    if (cancel && cancel->load()) return out;
+    const bool maybeAnimated = ext == QStringLiteral("gif") || ext == QStringLiteral("webp");
+    WicDecodeResult wic = WicImageDecoder::decode(path, maybeAnimated ? 0 : previewLimit);
+    if (wic.ok && !wic.image.isNull()) {
+        out.image = normalizeForFastDisplay(std::move(wic.image));
+        out.originalSize = wic.originalSize.isValid() ? wic.originalSize : out.image.size();
+        out.totalFrameCount = std::max(1, wic.totalFrameCount);
+        out.animated = maybeAnimated && out.totalFrameCount > 1;
+        out.wic = true;
+        out.firstDelayMs = wic.delayMs;
+        out.isProgressivePreview = previewLimit && out.originalSize != out.image.size();
+        out.decoderUsed = out.isProgressivePreview ? QStringLiteral("Windows WIC (快速预览)") : QStringLiteral("Windows WIC");
+        out.ok = !out.image.isNull();
+    } else {
+        out.errorMessage = wic.errorMessage.isEmpty()
+            ? QStringLiteral("无法解码此图片格式（%1）。").arg(out.formatName) : wic.errorMessage;
+    }
     out.decodeTimeMs = timer.elapsed();
     return out;
 }
@@ -86,211 +196,11 @@ LoadedImage loadSvg(const QString& filePath, QElapsedTimer& timer) {
 } // namespace
 
 LoadedImage ImageLoader::load(const QString& filePath, const std::atomic<bool>* cancelFlag) {
-    QElapsedTimer timer;
-    timer.start();
-
-    LoadedImage out;
-    out.filePath = filePath;
-
-    const QFileInfo fi(filePath);
-    if (!fi.exists() || !fi.isFile()) {
-        out.errorMessage = QStringLiteral("文件不存在或无法访问：%1").arg(filePath);
-        return out;
-    }
-
-    const QString ext = fi.suffix().toLower();
-    out.formatName = ext.toUpper();
-
-    if (ext == QStringLiteral("svg") || ext == QStringLiteral("svgz")) {
-        return loadSvg(filePath, timer);
-    }
-
-    const bool preferWic =
-        ext == QStringLiteral("heic") || ext == QStringLiteral("heif") ||
-        ext == QStringLiteral("hif")  || ext == QStringLiteral("avif");
-
-    if (!preferWic) {
-        QImageReader reader(filePath);
-        reader.setAutoTransform(true);
-        reader.setAllocationLimit(1024);
-
-        if (reader.canRead()) {
-            const QByteArray fmt = reader.format();
-            if (!fmt.isEmpty()) {
-                out.formatName = QString::fromLatin1(fmt).toUpper();
-            }
-
-            if (reader.supportsAnimation() && reader.imageCount() > 1) {
-                const int total = std::min(reader.imageCount(), 600);
-                out.totalFrameCount = total;
-                out.frames.reserve(total);
-                out.frameDelaysMs.reserve(total);
-                for (int i = 0; i < total; ++i) {
-                    if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-                        out.ok = false;
-                        return out;
-                    }
-                    QImage frame = reader.read();
-                    if (frame.isNull()) {
-                        break;
-                    }
-                    out.frames.append(normalizeForFastDisplay(std::move(frame)));
-                    out.frameDelaysMs.append(qMax(20, reader.nextImageDelay()));
-                }
-                if (!out.frames.isEmpty()) {
-                    out.image = out.frames.first();
-                    out.originalSize = out.image.size();
-                    out.totalFrameCount = static_cast<int>(out.frames.size());
-                    out.decoderUsed = QStringLiteral("Qt");
-                    out.ok = true;
-                    out.decodeTimeMs = timer.elapsed();
-                    return out;
-                }
-            } else {
-                QImage img = reader.read();
-                if (!img.isNull()) {
-                    out.originalSize = img.size();
-                    out.image = normalizeForFastDisplay(std::move(img));
-                    out.decoderUsed = QStringLiteral("Qt");
-                    out.ok = true;
-                    out.decodeTimeMs = timer.elapsed();
-                    return out;
-                }
-            }
-        }
-    }
-
-    WicDecodeResult wic = WicImageDecoder::decode(filePath, 0, true, cancelFlag);
-    if (wic.ok && !wic.image.isNull()) {
-        out.ok = true;
-        out.image = normalizeForFastDisplay(std::move(wic.image));
-        out.frames = std::move(wic.frames);
-        out.frameDelaysMs = std::move(wic.delaysMs);
-        out.originalSize = wic.originalSize.isValid() ? wic.originalSize : out.image.size();
-        out.totalFrameCount = std::max(wic.totalFrameCount, static_cast<int>(out.frames.size()));
-        out.decoderUsed = QStringLiteral("Windows WIC");
-        out.decodeTimeMs = timer.elapsed();
-        return out;
-    }
-
-    out.errorMessage = !wic.errorMessage.isEmpty()
-        ? wic.errorMessage
-        : QStringLiteral("无法解码此图片格式（%1）。").arg(out.formatName);
-    out.decodeTimeMs = timer.elapsed();
-    return out;
+    return decodeImage(filePath, 0, cancelFlag);
 }
 
-LoadedImage ImageLoader::loadFastFirstStage(const QString& filePath, int previewMaxDim) {
-    QElapsedTimer timer;
-    timer.start();
-
-    LoadedImage out;
-    out.filePath = filePath;
-
-    const QFileInfo fi(filePath);
-    if (!fi.exists() || !fi.isFile()) {
-        out.errorMessage = QStringLiteral("文件不存在或无法访问：%1").arg(filePath);
-        return out;
-    }
-
-    const QString ext = fi.suffix().toLower();
-    out.formatName = ext.toUpper();
-
-    if (ext == QStringLiteral("svg") || ext == QStringLiteral("svgz")) {
-        return loadSvg(filePath, timer);
-    }
-
-    const int cappedPreview = std::clamp(previewMaxDim, 1024, 3840);
-    const bool preferWic =
-        ext == QStringLiteral("heic") || ext == QStringLiteral("heif") ||
-        ext == QStringLiteral("hif")  || ext == QStringLiteral("avif");
-
-    if (!preferWic) {
-        QImageReader reader(filePath);
-        reader.setAutoTransform(true);
-        reader.setAllocationLimit(1024);
-
-        if (reader.canRead()) {
-            const QByteArray fmt = reader.format();
-            if (!fmt.isEmpty()) {
-                out.formatName = QString::fromLatin1(fmt).toUpper();
-            }
-
-            // 1. Animated GIF / WebP: decode Frame 0 immediately so user never waits for 100+ frames!
-            if (reader.supportsAnimation() && reader.imageCount() > 1) {
-                const int total = std::min(reader.imageCount(), 600);
-                QImage firstFrame = reader.read();
-                if (!firstFrame.isNull()) {
-                    out.image = normalizeForFastDisplay(std::move(firstFrame));
-                    out.originalSize = out.image.size();
-                    out.totalFrameCount = total;
-                    out.hasPendingAnimationFrames = true;
-                    out.decoderUsed = QStringLiteral("Qt (首帧快显)");
-                    out.ok = true;
-                    out.decodeTimeMs = timer.elapsed();
-                    return out;
-                }
-            }
-
-            // 2. Huge static image (> 4K / 8.3 MP): fast scaled preview (triggers libjpeg DCT scaling!)
-            const QSize headerSize = reader.size();
-            const bool huge = isHugeDimensions(headerSize);
-            if (huge && (fmt == "jpeg" || fmt == "jpg" || fmt == "webp" || fmt == "png")) {
-                QSize scaledTarget = headerSize.scaled(cappedPreview, cappedPreview, Qt::KeepAspectRatio);
-                if (scaledTarget.isValid() && scaledTarget.width() < headerSize.width()) {
-                    reader.setScaledSize(scaledTarget);
-                    QImage preview = reader.read();
-                    if (!preview.isNull()) {
-                        out.originalSize = headerSize;
-                        // Respect autoTransform transposition for originalSize metadata
-                        if ((preview.width() > preview.height()) != (headerSize.width() > headerSize.height())) {
-                            out.originalSize.transpose();
-                        }
-                        out.image = normalizeForFastDisplay(std::move(preview));
-                        out.isProgressivePreview = true;
-                        out.decoderUsed = QStringLiteral("Qt (快速预览)");
-                        out.ok = true;
-                        out.decodeTimeMs = timer.elapsed();
-                        return out;
-                    }
-                }
-            }
-
-            // 3. Normal static image: single-pass full-res zero-copy decode
-            QImage img = reader.read();
-            if (!img.isNull()) {
-                out.originalSize = img.size();
-                out.image = normalizeForFastDisplay(std::move(img));
-                out.decoderUsed = QStringLiteral("Qt");
-                out.ok = true;
-                out.decodeTimeMs = timer.elapsed();
-                return out;
-            }
-        }
-    }
-
-    // 4. Windows WIC Stage 1 (HEIC, AVIF, TIFF, WebP): decode Frame 0 with fast preview scaling if huge
-    WicDecodeResult wic = WicImageDecoder::decode(filePath, cappedPreview, false);
-    if (wic.ok && !wic.image.isNull()) {
-        out.ok = true;
-        out.image = normalizeForFastDisplay(std::move(wic.image));
-        out.originalSize = wic.originalSize.isValid() ? wic.originalSize : out.image.size();
-        out.totalFrameCount = std::max(1, wic.totalFrameCount);
-        out.hasPendingAnimationFrames = (wic.totalFrameCount > 1);
-        out.isProgressivePreview =
-            (out.originalSize.width() > out.image.width() || out.originalSize.height() > out.image.height());
-        out.decoderUsed = out.needsStage2Upgrade()
-            ? QStringLiteral("Windows WIC (快速预览)")
-            : QStringLiteral("Windows WIC");
-        out.decodeTimeMs = timer.elapsed();
-        return out;
-    }
-
-    out.errorMessage = !wic.errorMessage.isEmpty()
-        ? wic.errorMessage
-        : QStringLiteral("无法解码此图片格式（%1）。").arg(out.formatName);
-    out.decodeTimeMs = timer.elapsed();
-    return out;
+LoadedImage ImageLoader::loadFastFirstStage(const QString& filePath, int previewMaxDim, const std::atomic<bool>* cancelFlag) {
+    return decodeImage(filePath, std::clamp(previewMaxDim, 1024, 3840), cancelFlag);
 }
 
 QImage ImageLoader::loadThumbnail(const QString& filePath, const QSize& targetSize) {
@@ -332,7 +242,7 @@ QImage ImageLoader::loadThumbnail(const QString& filePath, const QSize& targetSi
         }
     }
 
-    WicDecodeResult wic = WicImageDecoder::decode(filePath, maxDim, false);
+    WicDecodeResult wic = WicImageDecoder::decode(filePath, maxDim);
     if (wic.ok && !wic.image.isNull()) {
         return wic.image;
     }

@@ -4,6 +4,7 @@
 #include "image/IImageCanvas.h"
 
 #include <QImage>
+#include <QElapsedTimer>
 #include <QSize>
 #include <QTimer>
 #include <QWidget>
@@ -30,6 +31,9 @@ public:
     void onColorAdjustmentsUpdated() override;
     void requestRepaint() override { update(); }
 
+signals:
+    void imagePainted();
+
 protected:
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
@@ -42,6 +46,7 @@ protected:
     void keyPressEvent(QKeyEvent* event) override;
 
 private:
+    bool m_pendingPaint = false;
     void rebuildPreviewBase();
     void updateAdjustedImages(bool fullResolution);
     void invalidateRenderCaches();
@@ -54,6 +59,8 @@ private:
     QImage m_adjustedFull;
     bool m_usingDownsampledPreview = false;
     QTimer m_fullResDebounce;
+    QTimer m_settleDelay;
+    QElapsedTimer m_frameClock;
 
     // Fast mipmap pyramid + async physical-pixel settled High-DPI display cache
     qint64 m_mipSourceKey = 0;

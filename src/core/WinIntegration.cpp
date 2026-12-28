@@ -1,5 +1,6 @@
 #include "core/WinIntegration.h"
 
+#include "core/AppVersion.h"
 #include "core/IrisRegistrySpec.h"
 #include "core/MediaTypes.h"
 
@@ -169,7 +170,7 @@ bool WinIntegration::registerUserFileAssociations(const QString& exePath,
     if (QFileInfo::exists(uninstallerPath)) {
         const QString uninstKey = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Iris");
         writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("DisplayName"), QStringLiteral("Iris 轻影"));
-        writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("DisplayVersion"), QStringLiteral("1.0.0"));
+        writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("DisplayVersion"), appinfo::currentVersion());
         writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("Publisher"), QStringLiteral("Iris Project"));
         writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("DisplayIcon"), iconRef);
         writeRegString(HKEY_CURRENT_USER, uninstKey, QStringLiteral("InstallLocation"),

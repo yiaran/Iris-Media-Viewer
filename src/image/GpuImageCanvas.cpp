@@ -103,6 +103,12 @@ GpuImageCanvas::GpuImageCanvas(CanvasInteraction* interaction, QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+    connect(this, &QOpenGLWidget::frameSwapped, this, [this] {
+        if (m_pendingSwap) {
+            m_pendingSwap = false;
+            emit imagePainted();
+        }
+    });
 }
 
 GpuImageCanvas::~GpuImageCanvas() {
@@ -240,6 +246,7 @@ void GpuImageCanvas::uploadTextureIfNeeded() {
     m_hasTexture = false;
 
     const QImage& src = m_interaction->state().image;
+    if (!src.isNull() && !m_textureId) glGenTextures(1, &m_textureId);
     if (src.isNull() || m_textureId == 0) {
         return;
     }
@@ -272,7 +279,15 @@ void GpuImageCanvas::uploadTextureIfNeeded() {
 }
 
 void GpuImageCanvas::onImageUpdated() {
+    m_pendingSwap = false;
     m_textureDirty = true;
+    if (m_interaction->state().image.isNull() && m_textureId && m_glReady && isValid()) {
+        makeCurrent();
+        glDeleteTextures(1, &m_textureId);
+        m_textureId = 0;
+        m_hasTexture = false;
+        doneCurrent();
+    }
     update();
 }
 
@@ -355,6 +370,7 @@ void GpuImageCanvas::paintGL() {
             m_program.setAttributeBuffer(m_locUv, GL_FLOAT, 2 * sizeof(float), 2, 4 * sizeof(float));
 
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            m_pendingSwap = dstRect.intersects(QRectF(rect()));
 
             m_program.disableAttributeArray(m_locPos);
             m_program.disableAttributeArray(m_locUv);
@@ -381,6 +397,7 @@ void GpuImageCanvas::paintGL() {
     }
 
     m_interaction->paintOverlays(painter, size());
+    if (!m_glReady) m_pendingSwap = dstRect.intersects(QRectF(rect()));
 }
 
 void GpuImageCanvas::resizeGL(int w, int h) {

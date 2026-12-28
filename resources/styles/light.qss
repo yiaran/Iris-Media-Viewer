@@ -190,35 +190,35 @@ QSlider::handle:horizontal {
     border-radius: 7px;
 }
 
-QListWidget, QTreeWidget, QTableWidget {
+QListView#playlistList, QListView#filmstripList, QTreeWidget, QTableWidget {
     background-color: #FFFFFF;
     border: 1px solid #DCE2EB;
     border-radius: 6px;
     outline: none;
 }
 
-QListWidget::item {
+QListView#playlistList::item {
     padding: 6px 8px;
     border-radius: 5px;
 }
 
-QListWidget::item:hover {
+QListView#playlistList::item:hover {
     background-color: #EEF2F9;
 }
 
-QListWidget::item:selected {
+QListView#playlistList::item:selected {
     background-color: #2563EB;
     color: #FFFFFF;
 }
 
-QListWidget#filmstripList {
+QListView#filmstripList {
     background-color: transparent;
     border: none;
 }
 
-QListWidget#filmstripList::item,
-QListWidget#filmstripList::item:hover,
-QListWidget#filmstripList::item:selected {
+QListView#filmstripList::item,
+QListView#filmstripList::item:hover,
+QListView#filmstripList::item:selected {
     padding: 0px;
     border: none;
     background-color: transparent;

@@ -26,6 +26,12 @@ QtMediaBackend::QtMediaBackend(QObject* parent)
     m_player->setAudioOutput(m_audioOutput);
     m_player->setVideoOutput(m_videoWidget);
 
+    connect(m_videoWidget->videoSink(), &QVideoSink::videoFrameChanged, this, [this](const QVideoFrame& frame) {
+        if (m_awaitingFrame && !m_currentPath.isEmpty() && frame.isValid()) {
+            m_awaitingFrame = false;
+            emit videoFrameReady();
+        }
+    });
     connect(m_player, &QMediaPlayer::positionChanged, this, &IMediaBackend::positionChanged);
     connect(m_player, &QMediaPlayer::durationChanged, this, [this](qint64 dur) {
         m_info.durationMs = dur;
@@ -75,6 +81,7 @@ QWidget* QtMediaBackend::videoWidget() {
 
 void QtMediaBackend::open(const QString& filePath, qint64 resumePositionMs) {
     m_currentPath = filePath;
+    m_awaitingFrame = true;
     m_pendingSeekMs = std::max<qint64>(0, resumePositionMs);
 
     m_info = MediaTrackInfo{};
@@ -102,6 +109,8 @@ void QtMediaBackend::stop() {
 void QtMediaBackend::releaseSource() {
     m_pendingSeekMs = 0;
     m_currentPath.clear();
+    m_awaitingFrame = false;
+    m_info = {};
     m_player->stop();
     m_player->setSource(QUrl());
 }

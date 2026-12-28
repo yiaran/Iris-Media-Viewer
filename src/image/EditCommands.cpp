@@ -143,11 +143,12 @@ void EditDocument::resetLiveColor() {
     setLiveColor(ColorAdjustments{});
 }
 
-void EditDocument::commitLiveColor() {
+void EditDocument::commitLiveColor(const QImage& composed) {
     if (m_baseImage.isNull() || m_liveColor.isIdentity()) {
         return;
     }
-    const QImage baked = ImageProcessor::applyColorAdjustments(m_baseImage, m_liveColor);
+    const QImage baked = composed.isNull() ? ImageProcessor::applyColorAdjustments(m_baseImage, m_liveColor) : composed;
+    if (baked.isNull()) return;
     const QImage before = m_baseImage;
     m_liveColor = ColorAdjustments{};
     emit liveColorChanged(m_liveColor);
@@ -155,48 +156,51 @@ void EditDocument::commitLiveColor() {
     emitDirtyIfChanged();
 }
 
-void EditDocument::ensureLiveColorCommittedBeforeTransform() {
-    if (!m_liveColor.isIdentity()) {
-        commitLiveColor();
-    }
+bool EditDocument::ensureLiveColorCommittedBeforeTransform() {
+    if (!m_liveColor.isIdentity()) commitLiveColor();
+    return m_liveColor.isIdentity();
 }
 
 void EditDocument::applyCrop(const QRect& rect) {
     if (m_baseImage.isNull()) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage cropped = ImageProcessor::crop(m_baseImage, rect);
-    if (cropped.size() == m_baseImage.size()) return;
+    if (cropped.isNull() || cropped.size() == m_baseImage.size()) return;
     m_undoStack.push(new ReplaceImageCommand(this, m_baseImage, cropped, QStringLiteral("裁剪图片")));
 }
 
 void EditDocument::applyRotate90(bool clockwise) {
     if (m_baseImage.isNull()) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage rotated = ImageProcessor::rotate90(m_baseImage, clockwise);
+    if (rotated.isNull()) return;
     m_undoStack.push(new ReplaceImageCommand(
         this, m_baseImage, rotated, clockwise ? QStringLiteral("顺时针旋转 90°") : QStringLiteral("逆时针旋转 90°")));
 }
 
 void EditDocument::applyRotateArbitrary(double angleDegrees) {
     if (m_baseImage.isNull() || std::fabs(angleDegrees) < 0.05) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage rotated = ImageProcessor::rotateArbitrary(m_baseImage, angleDegrees);
+    if (rotated.isNull()) return;
     m_undoStack.push(new ReplaceImageCommand(
         this, m_baseImage, rotated, QStringLiteral("旋转 %1°").arg(angleDegrees, 0, 'f', 1)));
 }
 
 void EditDocument::applyFlip(bool horizontal, bool vertical) {
     if (m_baseImage.isNull() || (!horizontal && !vertical)) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage flipped = ImageProcessor::flip(m_baseImage, horizontal, vertical);
+    if (flipped.isNull()) return;
     m_undoStack.push(new ReplaceImageCommand(
         this, m_baseImage, flipped, horizontal ? QStringLiteral("水平翻转") : QStringLiteral("垂直翻转")));
 }
 
 void EditDocument::applyResize(const QSize& newSize) {
-    if (m_baseImage.isNull() || !newSize.isValid() || newSize == m_baseImage.size()) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (m_baseImage.isNull() || newSize.isEmpty() || newSize == m_baseImage.size()) return;
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage resized = ImageProcessor::resize(m_baseImage, newSize, true);
+    if (resized.isNull()) return;
     m_undoStack.push(new ReplaceImageCommand(
         this, m_baseImage, resized,
         QStringLiteral("调整尺寸 (%1×%2)").arg(newSize.width()).arg(newSize.height())));
@@ -204,14 +208,16 @@ void EditDocument::applyResize(const QSize& newSize) {
 
 void EditDocument::applyAnnotation(const AnnotationItem& item) {
     if (m_baseImage.isNull() || item.type == AnnotationType::None) return;
-    ensureLiveColorCommittedBeforeTransform();
+    if (!ensureLiveColorCommittedBeforeTransform()) return;
     const QImage annotated = ImageProcessor::applyAnnotation(m_baseImage, item);
+    if (annotated.isNull()) return;
     m_undoStack.push(new ReplaceImageCommand(this, m_baseImage, annotated, QStringLiteral("添加标注")));
 }
 
-void EditDocument::markSavedClean() {
+void EditDocument::markSavedClean(const QImage& composed) {
     if (!m_liveColor.isIdentity()) {
-        commitLiveColor();
+        commitLiveColor(composed);
+        if (!m_liveColor.isIdentity()) return;
     }
     m_unsavedDraft = false;
     m_undoStack.setClean();

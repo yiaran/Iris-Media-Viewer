@@ -46,12 +46,21 @@ AnimControlBar::AnimControlBar(QWidget* parent)
 
     m_timer.setSingleShot(true);
     connect(&m_timer, &QTimer::timeout, this, [this]() {
-        if (!m_playing || m_frames.size() <= 1) {
-            return;
+        if (m_playing && hasAnimation()) {
+            m_targetIndex = (m_stream.index() + 1) % m_stream.count();
+            m_stream.request(m_targetIndex);
         }
-        m_currentIndex = (m_currentIndex + 1) % m_frames.size();
-        showCurrentFrame();
+    });
+    connect(&m_stream, &AnimationStream::frameChanged, this, [this](const QImage& pixels, int index, int total) {
+        m_frameLabel->setText(QStringLiteral("%1 / %2").arg(index + 1).arg(total));
+        emit frameChanged(pixels, index, total);
         scheduleNextFrame();
+    });
+    connect(&m_stream, &AnimationStream::failed, this, [this](const QString& error) {
+        m_timer.stop();
+        m_playing = false;
+        m_btnPlayPause->setText(QStringLiteral("播放"));
+        emit failed(error);
     });
 
     connect(m_btnPlayPause, &QPushButton::clicked, this, &AnimControlBar::togglePlayPause);
@@ -65,36 +74,27 @@ AnimControlBar::AnimControlBar(QWidget* parent)
     });
 }
 
-void AnimControlBar::setAnimation(const QVector<QImage>& frames, const QVector<int>& delaysMs) {
-    m_timer.stop();
-    m_frames = frames;
-    m_delaysMs = delaysMs;
-    m_currentIndex = 0;
-
-    if (m_frames.size() <= 1) {
-        m_playing = false;
-        setVisible(false);
-        return;
-    }
-
+void AnimControlBar::setAnimation(const LoadedImage& first, qint64 historyBytes) {
+    clearAnimation();
+    m_stream.start(first, historyBytes);
+    if (!hasAnimation()) return;
+    m_frameLabel->setText(QStringLiteral("1 / %1").arg(m_stream.count()));
     m_playing = true;
     m_btnPlayPause->setText(QStringLiteral("暂停"));
     setVisible(true);
-    showCurrentFrame();
     scheduleNextFrame();
 }
 
 void AnimControlBar::clearAnimation() {
     m_timer.stop();
-    m_frames.clear();
-    m_delaysMs.clear();
-    m_currentIndex = 0;
+    m_stream.stop();
+    m_targetIndex = 0;
     m_playing = false;
     setVisible(false);
 }
 
 void AnimControlBar::togglePlayPause() {
-    if (m_frames.size() <= 1) {
+    if (!hasAnimation()) {
         return;
     }
     m_playing = !m_playing;
@@ -103,42 +103,30 @@ void AnimControlBar::togglePlayPause() {
         scheduleNextFrame();
     } else {
         m_timer.stop();
+        m_targetIndex = m_stream.index();
+        m_stream.cancelStep();
     }
 }
 
 void AnimControlBar::stepFrame(int delta) {
-    if (m_frames.size() <= 1) {
+    if (!hasAnimation()) {
         return;
     }
     m_playing = false;
     m_timer.stop();
     m_btnPlayPause->setText(QStringLiteral("播放"));
-    const int n = m_frames.size();
-    m_currentIndex = ((m_currentIndex + delta) % n + n) % n;
-    showCurrentFrame();
+    const int n = m_stream.count();
+    m_targetIndex = ((m_targetIndex + delta) % n + n) % n;
+    m_stream.request(m_targetIndex);
 }
 
 QImage AnimControlBar::currentFrame() const {
-    if (m_currentIndex >= 0 && m_currentIndex < m_frames.size()) {
-        return m_frames[m_currentIndex];
-    }
-    return {};
-}
-
-void AnimControlBar::showCurrentFrame() {
-    if (m_currentIndex < 0 || m_currentIndex >= m_frames.size()) {
-        return;
-    }
-    m_frameLabel->setText(QStringLiteral("%1 / %2").arg(m_currentIndex + 1).arg(m_frames.size()));
-    emit frameChanged(m_frames[m_currentIndex], m_currentIndex, m_frames.size());
+    return m_stream.current();
 }
 
 void AnimControlBar::scheduleNextFrame() {
-    if (!m_playing || m_frames.size() <= 1) {
-        return;
-    }
-    int baseDelay = (m_currentIndex < m_delaysMs.size()) ? m_delaysMs[m_currentIndex] : 100;
-    if (baseDelay < 16) baseDelay = 100;
+    if (!m_playing || !hasAnimation()) return;
+    const int baseDelay = m_stream.delayMs();
     const int adjusted = std::max(16, static_cast<int>(baseDelay / std::max(0.1, m_speed)));
     m_timer.start(adjusted);
 }

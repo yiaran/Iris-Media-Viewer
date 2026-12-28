@@ -1,371 +1,299 @@
 #include "image/ImageCache.h"
 
-#include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
-#include <QMetaObject>
-#include <QMutexLocker>
-#include <QPointer>
 #include <QThread>
 #include <algorithm>
 
 namespace iris {
 
-ImageCache::ImageCache(QObject* parent)
-    : QObject(parent) {
-    qRegisterMetaType<iris::LoadedImage>("iris::LoadedImage");
-
+ImageCache::ImageCache(QObject* parent) : QObject(parent) {
+    qRegisterMetaType<LoadedImage>();
     const int cores = std::max(2, QThread::idealThreadCount());
-    m_foregroundPool.setMaxThreadCount(std::clamp(cores / 2, 2, 4));
-    m_backgroundPool.setMaxThreadCount(std::clamp(cores / 2, 2, 4));
+    m_foregroundPool.setMaxThreadCount(std::clamp(cores / 2, 2, 3));
+    m_backgroundPool.setMaxThreadCount(std::clamp(cores / 4, 1, 2));
+    m_backgroundPool.setThreadPriority(QThread::LowPriority);
+    setMemoryBudgetMB(m_budgetMB);
 }
 
 ImageCache::~ImageCache() {
-    m_alive->store(false, std::memory_order_release);
-    m_shutdown->store(true, std::memory_order_release);
-    m_defaultTokenTracker->fetch_add(1, std::memory_order_relaxed);
-    m_preloadGen->fetch_add(1, std::memory_order_relaxed);
+    for (const auto& job : std::as_const(m_jobs)) job->canceled = true;
+    blockSignals(true);
+    clearThumbnails();
     m_foregroundPool.clear();
     m_backgroundPool.clear();
+    // No worker can post to this object beyond this point.
     m_foregroundPool.waitForDone();
     m_backgroundPool.waitForDone();
 }
 
-QString ImageCache::normalizeKey(const QString& filePath) {
-    return QDir::cleanPath(QFileInfo(filePath).absoluteFilePath()).toLower();
+QString ImageCache::normalizeKey(const QString& path) {
+    return QDir::cleanPath(QFileInfo(path).absoluteFilePath()).toLower();
 }
 
 void ImageCache::setMemoryBudgetMB(int mb) {
-    QMutexLocker locker(&m_mutex);
-    m_budgetBytes = static_cast<qint64>(std::clamp(mb, 64, 2048)) * 1024LL * 1024LL;
-    evictIfNeededLocked();
+    m_budgetMB = std::clamp(mb, 64, 2048);
+    m_thumbs.setMaxCost(std::min(m_budgetMB / 8, 40) * 1024LL * 1024);
+    adjustImageBudget();
 }
 
-int ImageCache::memoryBudgetMB() const {
-    QMutexLocker locker(&m_mutex);
-    return static_cast<int>(m_budgetBytes / (1024LL * 1024LL));
+void ImageCache::adjustImageBudget() {
+    m_images.setMaxCost(m_budgetMB * 1024LL * 1024 - m_thumbs.totalCost());
 }
 
-qint64 ImageCache::currentBytesUsed() const {
-    QMutexLocker locker(&m_mutex);
-    return m_usedBytes;
-}
-
-int ImageCache::cachedCount() const {
-    QMutexLocker locker(&m_mutex);
-    return static_cast<int>(m_lruMap.size());
-}
-
-void ImageCache::evictIfNeededLocked() {
-    while (m_usedBytes > m_budgetBytes && m_lruList.size() > 1) {
-        const auto& victim = m_lruList.back();
-        m_usedBytes -= victim.bytes;
-        m_lruMap.erase(victim.key);
-        m_lruList.pop_back();
+std::optional<LoadedImage> ImageCache::get(const QString& path) {
+    const auto key = normalizeKey(path);
+    if (const auto* hit = m_images.object(key)) {
+        if (!hit->stamp.valid() || hit->stamp == FileStamp::read(path)) return *hit;
+        // Also revoke stale thumbnail work and notify visible filmstrips in all windows.
+        invalidate(path);
     }
+    return std::nullopt;
 }
 
-std::optional<LoadedImage> ImageCache::get(const QString& filePath) {
-    const QString key = normalizeKey(filePath);
-    QMutexLocker locker(&m_mutex);
-    auto it = m_lruMap.find(key);
-    if (it == m_lruMap.end()) {
-        return std::nullopt;
-    }
-    m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
-    return it->second->value;
+void ImageCache::put(const QString& path, const LoadedImage& image) {
+    if (!image.ok || image.image.isNull()) return;
+    const QString key = normalizeKey(path);
+    const auto bytes = image.estimatedBytes();
+    if (bytes > m_images.maxCost()) return;
+    m_images.remove(key);
+    m_images.insert(key, new LoadedImage(image), bytes);
 }
 
-void ImageCache::put(const QString& filePath, const LoadedImage& image) {
-    // Only cache complete full-res / full-animation images in the LRU pool
-    if (!image.ok || image.image.isNull() || image.needsStage2Upgrade()) {
-        return;
+void ImageCache::invalidate(const QString& path) {
+    const QString key = normalizeKey(path);
+    m_images.remove(key);
+    m_thumbs.remove(key);
+    if (auto flag = m_thumbnailJobs.take(key).canceled) *flag = true;
+    emit thumbnailInvalidated(path);
+    adjustImageBudget();
+    for (const auto& job : std::as_const(m_jobs)) {
+        if (normalizeKey(job->path) == key) job->invalidated = true;
     }
-    const QString key = normalizeKey(filePath);
-    const qint64 bytes = std::max<qint64>(1, image.estimatedBytes());
-
-    QMutexLocker locker(&m_mutex);
-    auto it = m_lruMap.find(key);
-    if (it != m_lruMap.end()) {
-        m_usedBytes -= it->second->bytes;
-        it->second->value = image;
-        it->second->bytes = bytes;
-        m_usedBytes += bytes;
-        m_lruList.splice(m_lruList.begin(), m_lruList, it->second);
-    } else {
-        if (bytes > m_budgetBytes && !m_lruList.empty()) {
-            return;
-        }
-        m_lruList.push_front(LruItem{key, image, bytes});
-        m_lruMap.emplace(key, m_lruList.begin());
-        m_usedBytes += bytes;
-    }
-    evictIfNeededLocked();
-}
-
-void ImageCache::invalidate(const QString& filePath) {
-    const QString key = normalizeKey(filePath);
-    {
-        QMutexLocker locker(&m_mutex);
-        auto it = m_lruMap.find(key);
-        if (it != m_lruMap.end()) {
-            m_usedBytes -= it->second->bytes;
-            m_lruList.erase(it->second);
-            m_lruMap.erase(it);
-        }
-    }
-    {
-        QMutexLocker locker(&m_thumbMutex);
-        auto it = m_thumbMap.find(key);
-        if (it != m_thumbMap.end()) {
-            m_thumbList.erase(it->second);
-            m_thumbMap.erase(it);
-        }
-    }
+    prune();
 }
 
 void ImageCache::clear() {
-    QMutexLocker locker(&m_mutex);
-    m_lruMap.clear();
-    m_lruList.clear();
-    m_usedBytes = 0;
+    m_images.clear();
+    // Visible loads may still deliver their result, but must not refill a cleared LRU.
+    for (const auto& job : std::as_const(m_jobs)) job->cacheResult = false;
+    prune();
 }
 
-void ImageCache::requestImage(const QString& filePath,
-                              quint64 requestToken,
-                              std::shared_ptr<std::atomic<quint64>> windowTokenTracker,
-                              int previewMaxDim) {
-    auto tracker = windowTokenTracker ? std::move(windowTokenTracker) : m_defaultTokenTracker;
-    tracker->store(requestToken, std::memory_order_release);
-
-    if (auto cached = get(filePath)) {
-        emit imageReady(filePath, *cached, requestToken);
-        return;
-    }
-
-    QPointer<ImageCache> self(this);
-    auto alive = m_alive;
-
-    m_foregroundPool.start([this, self, alive, tracker, filePath, requestToken, previewMaxDim]() {
-        if (!alive->load(std::memory_order_acquire) ||
-            tracker->load(std::memory_order_acquire) != requestToken) {
-            return;
-        }
-
-        LoadedImage stage1 = ImageLoader::loadFastFirstStage(filePath, previewMaxDim);
-        if (!alive->load(std::memory_order_acquire)) {
-            return;
-        }
-        if (stage1.ok && !stage1.needsStage2Upgrade()) {
-            put(filePath, stage1);
-        }
-        if (tracker->load(std::memory_order_acquire) != requestToken) {
-            return;
-        }
-
-        const bool needUpgrade = stage1.ok && stage1.needsStage2Upgrade();
-        if (auto* app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                app,
-                [self, alive, tracker, filePath, stage1 = std::move(stage1), requestToken]() {
-                    if (self && alive->load(std::memory_order_acquire) &&
-                        tracker->load(std::memory_order_acquire) == requestToken) {
-                        emit self->imageReady(filePath, stage1, requestToken);
-                    }
-                },
-                Qt::QueuedConnection);
-        }
-
-        if (needUpgrade) {
-            requestStage2Upgrade(filePath, requestToken, tracker);
-        }
-    });
-}
-
-void ImageCache::requestStage2Upgrade(const QString& filePath,
-                                      quint64 requestToken,
-                                      std::shared_ptr<std::atomic<quint64>> windowTokenTracker) {
-    auto tracker = windowTokenTracker ? std::move(windowTokenTracker) : m_defaultTokenTracker;
-    QPointer<ImageCache> self(this);
-    auto alive = m_alive;
-    auto shutdown = m_shutdown;
-
-    m_backgroundPool.start([this, self, alive, shutdown, tracker, filePath, requestToken]() {
-        if (!alive->load(std::memory_order_acquire) ||
-            tracker->load(std::memory_order_acquire) != requestToken) {
-            return;
-        }
-
-        LoadedImage full = ImageLoader::load(filePath, shutdown.get());
-        if (!alive->load(std::memory_order_acquire) || !full.ok) {
-            return;
-        }
-        put(filePath, full);
-
-        if (tracker->load(std::memory_order_acquire) != requestToken) {
-            return;
-        }
-        if (auto* app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                app,
-                [self, alive, tracker, filePath, full = std::move(full), requestToken]() {
-                    if (self && alive->load(std::memory_order_acquire) &&
-                        tracker->load(std::memory_order_acquire) == requestToken) {
-                        emit self->imageUpgraded(filePath, full, requestToken);
-                    }
-                },
-                Qt::QueuedConnection);
-        }
-    });
-}
-
-void ImageCache::preloadNeighbors(const QVector<MediaEntry>& entries, int currentIndex, int radius, int direction) {
-    if (entries.isEmpty() || currentIndex < 0 || currentIndex >= entries.size() || radius <= 0) {
-        return;
-    }
-
-    const quint64 gen = m_preloadGen->fetch_add(1, std::memory_order_relaxed) + 1;
-    const int dir = (direction >= 0) ? 1 : -1;
-
-    QVector<int> offsets;
-    offsets.reserve(radius * 2);
-    offsets.append(dir * 1);
-    if (radius >= 2) {
-        offsets.append(dir * 2);
-    }
-    offsets.append(-dir * 1);
-    for (int d = 3; d <= radius; ++d) {
-        offsets.append(dir * d);
-    }
-    for (int d = 2; d <= radius; ++d) {
-        offsets.append(-dir * d);
-    }
-
-    auto alive = m_alive;
-    auto shutdown = m_shutdown;
-    auto preloadGen = m_preloadGen;
-
-    for (int delta : offsets) {
-        const int idx = currentIndex + delta;
-        if (idx < 0 || idx >= entries.size()) {
-            continue;
-        }
-        const MediaEntry& entry = entries[idx];
-        if (!MediaTypes::isImageKind(entry.kind)) {
-            continue;
-        }
-
-        const QString key = normalizeKey(entry.filePath);
-        {
-            QMutexLocker locker(&m_mutex);
-            if (m_lruMap.find(key) != m_lruMap.end() || m_inflightPreloads.contains(key)) {
-                continue;
-            }
-            m_inflightPreloads.insert(key);
-        }
-
-        const QString path = entry.filePath;
-        m_backgroundPool.start([this, alive, shutdown, preloadGen, gen, path, key]() {
-            struct Guard {
-                ImageCache* cache;
-                QString k;
-                ~Guard() {
-                    QMutexLocker locker(&cache->m_mutex);
-                    cache->m_inflightPreloads.remove(k);
-                }
-            } guard{this, key};
-
-            if (!alive->load(std::memory_order_acquire) ||
-                preloadGen->load(std::memory_order_relaxed) != gen) {
-                return;
-            }
-            LoadedImage loaded = ImageLoader::load(path, shutdown.get());
-            if (alive->load(std::memory_order_acquire) && loaded.ok) {
-                put(path, loaded);
-            }
+void ImageCache::prune() {
+    for (auto it = m_jobs.begin(); it != m_jobs.end();) {
+        auto& job = *it.value();
+        job.subscribers.removeIf([&](const Subscriber& s) {
+            return !s.current() || (s.preload && (!job.cacheResult || job.invalidated));
         });
+        if (job.subscribers.isEmpty()) {
+            job.canceled = true;
+            it = m_jobs.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
-std::optional<QImage> ImageCache::getThumbnail(const QString& filePath) {
-    const QString key = normalizeKey(filePath);
-    QMutexLocker locker(&m_thumbMutex);
-    auto it = m_thumbMap.find(key);
-    if (it == m_thumbMap.end()) {
-        return std::nullopt;
-    }
-    m_thumbList.splice(m_thumbList.begin(), m_thumbList, it->second);
-    return it->second->image;
+void ImageCache::cancelRequests(const Tracker& owner) {
+    if (owner) ++(*owner);
+    prune();
+    pruneThumbnails();
 }
 
-void ImageCache::requestThumbnail(const QString& filePath, const QSize& targetSize) {
-    if (auto cached = getThumbnail(filePath)) {
-        emit thumbnailReady(filePath, *cached);
+void ImageCache::prepareFirstImage(const QString& path, const Tracker& owner) {
+    if (!owner || !MediaTypes::isImageKind(MediaTypes::detectKind(path, false)) ||
+        m_images.contains(normalizeKey(path))) return;
+    subscribe(QDir::cleanPath(QFileInfo(path).absoluteFilePath()), 2560, {owner, owner->load(), true}, true);
+}
+
+ImageCache::RequestState ImageCache::requestImage(const QString& path, quint64 token, Tracker owner, int previewMaxDim) {
+    if (!owner) owner = m_defaultOwner;
+    owner->store(token);
+    if (auto cached = get(path)) {
+        cached->cacheHit = true;
+        prune();
+        emit imageReady(path, *cached, token, owner);
+        if (cached->needsStage2Upgrade() && owner->load() == token) requestStage2Upgrade(path, token, owner);
+        return RequestState::Cached;
+    }
+    // Join an in-flight neighbor before dropping this window's older subscriptions.
+    const auto result = subscribe(path, std::clamp(previewMaxDim, 1024, 3840), {owner, token, false});
+    prune();
+    return result;
+}
+
+void ImageCache::requestStage2Upgrade(const QString& path, quint64 token, Tracker owner) {
+    if (!owner || owner->load() != token) return;
+    if (auto hit = get(path); hit && !hit->needsStage2Upgrade()) {
+        emit imageUpgraded(path, *hit, token, owner);
         return;
     }
+    subscribe(path, 0, {owner, token, false});
+}
 
-    const QString key = normalizeKey(filePath);
-    {
-        QMutexLocker locker(&m_thumbMutex);
-        if (m_inflightThumbs.contains(key)) {
-            return;
-        }
-        m_inflightThumbs.insert(key);
+ImageCache::RequestState ImageCache::subscribe(const QString& path, int previewDim, const Subscriber& subscriber,
+                                                bool urgent, bool cacheResult) {
+    const auto key = normalizeKey(path) + QChar(0) + QString::number(previewDim);
+    auto& slot = m_jobs[key];
+    if (slot && slot->invalidated) {
+        auto stale = m_jobs.take(key);
+        stale->canceled = true;
+        // Resolve any visible users of the stale generation with a failure.
+        finish(key, stale, {});
+        return subscribe(path, previewDim, subscriber, urgent, cacheResult);
     }
+    const bool fresh = !slot;
+    if (fresh) {
+        slot = std::make_shared<Job>();
+        slot->path = path;
+        slot->cacheResult = cacheResult;
+        slot->previewDim = previewDim;
+    }
+    const auto job = slot;
+    for (const auto& s : std::as_const(job->subscribers)) {
+        if (s.owner == subscriber.owner && s.token == subscriber.token && (!s.preload || subscriber.preload))
+            return RequestState::Joined;
+    }
+    job->subscribers.append(subscriber);
+    const bool promote = (!subscriber.preload || urgent) && !job->foreground;
+    if (promote) job->foreground = true;
+    if (fresh || promote) schedule(key, job);
+    return fresh ? RequestState::Started : RequestState::Joined;
+}
 
-    QPointer<ImageCache> self(this);
-    auto alive = m_alive;
+void ImageCache::schedule(const QString& key, const JobPtr& job) {
+    auto& pool = job->foreground ? m_foregroundPool : m_backgroundPool;
+    const int priority = job->foreground ? (job->previewDim ? 3 : 2) : 0;
+    pool.start([this, key, job]() {
+        // Promotion can enqueue a second runner. Only one actually decodes.
+        if (job->canceled || job->started.exchange(true)) return;
+        const auto version = FileStamp::read(job->path);
+        LoadedImage image = job->previewDim
+            ? ImageLoader::loadFastFirstStage(job->path, job->previewDim, &job->canceled)
+            : ImageLoader::load(job->path, &job->canceled);
+        if (job->canceled) return;
+        image.stamp = version;
+        if (image.ok && (!version.valid() || version != FileStamp::read(job->path))) {
+            image.ok = false;
+            image.errorMessage = QStringLiteral("读取期间文件发生变化，请重新打开。");
+        }
+        QMetaObject::invokeMethod(this, [this, key, job, image = std::move(image)]() mutable {
+            if (!job->canceled) finish(key, job, std::move(image));
+        }, Qt::QueuedConnection);
+    }, priority);
+}
 
-    m_backgroundPool.start([this, self, alive, filePath, key, targetSize]() {
-        struct Guard {
-            ImageCache* cache;
-            QString k;
-            ~Guard() {
-                QMutexLocker locker(&cache->m_thumbMutex);
-                cache->m_inflightThumbs.remove(k);
+void ImageCache::finish(const QString& key, const JobPtr& job, LoadedImage image) {
+    if (m_jobs.value(key) == job) m_jobs.remove(key);
+    if (job->invalidated) {
+        image.ok = false;
+        image.errorMessage = QStringLiteral("文件已被修改，请重新打开。");
+    }
+    if (!std::any_of(job->subscribers.cbegin(), job->subscribers.cend(),
+                     [](const Subscriber& s) { return s.current(); })) return;
+
+    if (image.ok && job->cacheResult) put(job->path, image);
+    for (const auto& s : std::as_const(job->subscribers)) {
+        if (s.preload || !s.current()) continue;
+        if (job->previewDim) {
+            emit imageReady(job->path, image, s.token, s.owner);
+            if (image.ok && image.needsStage2Upgrade() && s.current()) {
+                if (job->cacheResult) requestStage2Upgrade(job->path, s.token, s.owner);
+                else subscribe(job->path, 0, s, true, false);
             }
-        } guard{this, key};
+        } else {
+            emit imageUpgraded(job->path, image, s.token, s.owner);
+        }
+    }
+}
 
-        if (!alive->load(std::memory_order_acquire)) {
-            return;
-        }
-        QImage thumb = ImageLoader::loadThumbnail(filePath, targetSize);
-        if (!alive->load(std::memory_order_acquire) || thumb.isNull()) {
-            return;
-        }
-        {
-            QMutexLocker locker(&m_thumbMutex);
-            auto it = m_thumbMap.find(key);
-            if (it != m_thumbMap.end()) {
-                it->second->image = thumb;
-                m_thumbList.splice(m_thumbList.begin(), m_thumbList, it->second);
-            } else {
-                m_thumbList.push_front(ThumbItem{key, thumb});
-                m_thumbMap.emplace(key, m_thumbList.begin());
-                while (m_thumbList.size() > kMaxThumbEntries) {
-                    const QString victim = m_thumbList.back().key;
-                    m_thumbMap.erase(victim);
-                    m_thumbList.pop_back();
-                }
-            }
-        }
-        if (auto* app = QCoreApplication::instance()) {
-            QMetaObject::invokeMethod(
-                app,
-                [self, alive, filePath, thumb]() {
-                    if (self && alive->load(std::memory_order_acquire)) {
-                        emit self->thumbnailReady(filePath, thumb);
-                    }
-                },
-                Qt::QueuedConnection);
-        }
-    });
+void ImageCache::preloadNeighbors(const QVector<MediaEntry>& entries, int index, int radius, int direction, Tracker owner) {
+    if (!owner) owner = m_defaultOwner;
+    if (index < 0 || index >= entries.size() || radius < 1) return;
+    const int dir = direction < 0 ? -1 : 1;
+    for (auto& job : m_jobs) {
+        job->subscribers.removeIf([&](const Subscriber& s) { return s.preload && s.owner == owner; });
+    }
+    // Keep at most two neighbors in each direction. Never predecode whole animations.
+    if (m_budgetMB <= 128) radius = 1;
+    for (int delta : {dir, dir * 2, -dir, -dir * 2}) {
+        int i = index + delta;
+        if (std::abs(delta) > radius || i < 0 || i >= entries.size()) continue;
+        const auto& entry = entries.at(i);
+        if (!MediaTypes::isImageKind(entry.kind) || m_images.contains(normalizeKey(entry.filePath))) continue;
+        subscribe(entry.filePath, 2560, {owner, owner->load(), true});
+    }
+    prune();
+}
+
+std::optional<QImage> ImageCache::getThumbnail(const QString& path) {
+    const auto key = normalizeKey(path);
+    if (const auto* hit = m_thumbs.object(key)) {
+        if (hit->stamp == FileStamp::read(path)) return hit->image;
+        m_thumbs.remove(key);
+        adjustImageBudget();
+        emit thumbnailInvalidated(path);
+    }
+    return std::nullopt;
+}
+
+void ImageCache::requestThumbnail(const QString& path, const QSize& size) {
+    subscribeThumbnail(path, size, m_defaultThumbOwner);
+}
+
+void ImageCache::requestVisibleThumbnails(const QStringList& paths, const QSize& size, const Tracker& owner) {
+    if (!owner) return;
+    ++(*owner);
+    for (const auto& path : paths) subscribeThumbnail(path, size, owner);
+    // Attach this viewport before dropping its old requests so overlaps keep decoding.
+    pruneThumbnails();
+}
+
+void ImageCache::pruneThumbnails() {
+    for (auto it = m_thumbnailJobs.begin(); it != m_thumbnailJobs.end();) {
+        it->subscribers.removeIf([](const Subscriber& s) { return !s.current(); });
+        if (it->subscribers.isEmpty()) {
+            *it->canceled = true;
+            it = m_thumbnailJobs.erase(it);
+        } else ++it;
+    }
+}
+
+void ImageCache::subscribeThumbnail(const QString& path, const QSize& size, const Tracker& owner) {
+    if (auto cached = getThumbnail(path)) {
+        emit thumbnailReady(path, *cached);
+        return;
+    }
+    const QString key = normalizeKey(path);
+    auto& job = m_thumbnailJobs[key];
+    for (const auto& s : std::as_const(job.subscribers)) if (s.owner == owner && s.current()) return;
+    job.subscribers.append({owner, owner->load(), false});
+    if (job.canceled) return;
+    const auto canceled = job.canceled = std::make_shared<std::atomic_bool>(false);
+    m_backgroundPool.start([this, path, key, size, canceled]() {
+        if (*canceled) return;
+        const FileStamp version = FileStamp::read(path);
+        auto thumb = ImageLoader::loadThumbnail(path, size);
+        if (*canceled) return;
+        if (version != FileStamp::read(path)) thumb = {};
+        QMetaObject::invokeMethod(this, [this, path, key, thumb, version, canceled]() {
+            if (*canceled) return;
+            m_thumbnailJobs.remove(key);
+            if (thumb.isNull()) return;
+            m_thumbs.insert(key, new Thumbnail{thumb, version}, thumb.sizeInBytes());
+            adjustImageBudget();
+            emit thumbnailReady(path, thumb);
+        }, Qt::QueuedConnection);
+    }, 1);
 }
 
 void ImageCache::clearThumbnails() {
-    QMutexLocker locker(&m_thumbMutex);
-    m_thumbMap.clear();
-    m_thumbList.clear();
+    for (const auto& job : std::as_const(m_thumbnailJobs)) *job.canceled = true;
+    m_thumbnailJobs.clear();
+    m_thumbs.clear();
+    adjustImageBudget();
+    emit thumbnailsCleared();
 }
 
 } // namespace iris

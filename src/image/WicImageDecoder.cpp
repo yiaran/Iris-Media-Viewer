@@ -151,7 +151,7 @@ QImage convertSourceToQImage(IWICImagingFactory* factory,
     }
 
     ComPtr<IWICBitmapSource> current = source;
-    if (maxExtent > 0 && (static_cast<int>(w) > maxExtent || static_cast<int>(h) > maxExtent)) {
+    if (maxExtent > 0 && (w > UINT(maxExtent) || h > UINT(maxExtent))) {
         const double scale = static_cast<double>(maxExtent) / static_cast<double>(std::max(w, h));
         const UINT dstW = std::max<UINT>(1, static_cast<UINT>(std::lround(w * scale)));
         const UINT dstH = std::max<UINT>(1, static_cast<UINT>(std::lround(h * scale)));
@@ -164,6 +164,9 @@ QImage convertSourceToQImage(IWICImagingFactory* factory,
         }
     }
 
+    // Do not let a failed scaler turn a thumbnail into an unbounded allocation.
+    if ((maxExtent > 0 && std::max(w, h) > UINT(maxExtent)) ||
+        quint64(w) * h > 256ULL * 1024 * 1024) return {};
     ComPtr<IWICFormatConverter> converter;
     if (FAILED(factory->CreateFormatConverter(&converter))) {
         return {};
@@ -195,8 +198,7 @@ QImage convertSourceToQImage(IWICImagingFactory* factory,
 
 WicDecodeResult WicImageDecoder::decode(const QString& filePath,
                                         int maxExtent,
-                                        bool decodeAllFrames,
-                                        const std::atomic<bool>* cancelFlag) {
+                                        int frameIndex) {
     WicDecodeResult result;
 #ifdef Q_OS_WIN
     ScopedComInit com;
@@ -236,75 +238,36 @@ WicDecodeResult WicImageDecoder::decode(const QString& filePath,
         result.errorMessage = QStringLiteral("图像不包含有效帧。");
         return result;
     }
-    result.totalFrameCount = static_cast<int>(frameCount);
-
-    ComPtr<IWICBitmapFrameDecode> firstFrame;
-    if (FAILED(decoder->GetFrame(0, &firstFrame)) || !firstFrame) {
-        result.errorMessage = QStringLiteral("无法读取图像首帧。");
+    if (frameIndex < 0 || UINT(frameIndex) >= frameCount || frameCount > INT_MAX) {
+        result.errorMessage = QStringLiteral("图像帧索引无效。");
         return result;
     }
-
-    UINT origW = 0, origH = 0;
-    firstFrame->GetSize(&origW, &origH);
-    result.originalSize = QSize(static_cast<int>(origW), static_cast<int>(origH));
-
-    const int orient = readExifOrientation(firstFrame.Get());
-    QImage firstImg = convertSourceToQImage(factory.Get(), firstFrame.Get(), maxExtent);
-    if (firstImg.isNull()) {
-        result.errorMessage = QStringLiteral("图像像素转换失败。");
+    result.totalFrameCount = int(frameCount);
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(UINT(frameIndex), &frame)) || !frame) {
+        result.errorMessage = QStringLiteral("无法读取图像帧。");
         return result;
     }
-    firstImg = applyExifOrientation(firstImg, orient);
-    if (orient >= 5 && orient <= 8) {
-        result.originalSize.transpose();
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || w > INT_MAX || h > INT_MAX) return result;
+    result.originalSize = QSize(int(w), int(h));
+    const int orient = readExifOrientation(frame.Get());
+    QImage pixels = convertSourceToQImage(factory.Get(), frame.Get(), maxExtent);
+    if (pixels.isNull()) {
+        result.errorMessage = QStringLiteral("图像像素转换失败或图片过大。");
+        return result;
     }
-
-    result.image = firstImg;
-    result.ok = true;
-
-    if (decodeAllFrames && frameCount > 1 && maxExtent == 0) {
-        // Cap extreme animation frames to prevent runaway memory usage
-        const UINT cappedCount = std::min<UINT>(frameCount, 600);
-        result.frames.reserve(static_cast<int>(cappedCount));
-        result.delaysMs.reserve(static_cast<int>(cappedCount));
-
-        QImage canvas(firstImg.size(), QImage::Format_ARGB32_Premultiplied);
-        canvas.fill(Qt::transparent);
-        {
-            QPainter p(&canvas);
-            p.drawImage(0, 0, firstImg);
-        }
-        result.frames.append(canvas.copy());
-        result.delaysMs.append(readFrameDelayMs(firstFrame.Get()));
-
-        for (UINT i = 1; i < cappedCount; ++i) {
-            if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
-                break;
-            }
-            ComPtr<IWICBitmapFrameDecode> frame;
-            if (FAILED(decoder->GetFrame(i, &frame)) || !frame) {
-                continue;
-            }
-            QImage fImg = convertSourceToQImage(factory.Get(), frame.Get(), 0);
-            if (fImg.isNull()) {
-                continue;
-            }
-            const QPoint offset = readFrameOffset(frame.Get());
-            if (fImg.size() == canvas.size() && offset.isNull()) {
-                canvas = fImg;
-            } else {
-                QPainter p(&canvas);
-                p.drawImage(offset, fImg);
-            }
-            result.frames.append(canvas.copy());
-            result.delaysMs.append(readFrameDelayMs(frame.Get()));
-        }
+    result.image = applyExifOrientation(pixels, orient);
+    if (orient >= 5 && orient <= 8) result.originalSize.transpose();
+    if (frameCount > 1) {
+        result.delayMs = readFrameDelayMs(frame.Get());
+        result.offset = readFrameOffset(frame.Get());
     }
+    result.ok = !result.image.isNull();
 #else
     Q_UNUSED(filePath);
     Q_UNUSED(maxExtent);
-    Q_UNUSED(decodeAllFrames);
-    Q_UNUSED(cancelFlag);
+    Q_UNUSED(frameIndex);
     result.errorMessage = QStringLiteral("WIC 仅在 Windows 平台可用。");
 #endif
     return result;
@@ -345,6 +308,7 @@ bool WicImageDecoder::encode(const QImage& image,
 
     ComPtr<IWICStream> stream;
     if (FAILED(factory->CreateStream(&stream))) {
+        if (errorOut) *errorOut = QStringLiteral("创建图像写入流失败。");
         return false;
     }
     const std::wstring wPath = QFileInfo(filePath).absoluteFilePath().toStdWString();
@@ -363,6 +327,7 @@ bool WicImageDecoder::encode(const QImage& image,
     ComPtr<IWICBitmapFrameEncode> frameEncode;
     ComPtr<IPropertyBag2> props;
     if (FAILED(encoder->CreateNewFrame(&frameEncode, &props))) {
+        if (errorOut) *errorOut = QStringLiteral("创建图像编码帧失败。");
         return false;
     }
 
@@ -377,20 +342,38 @@ bool WicImageDecoder::encode(const QImage& image,
     }
 
     if (FAILED(frameEncode->Initialize(props.Get()))) {
+        if (errorOut) *errorOut = QStringLiteral("初始化图像编码帧失败。");
         return false;
     }
 
     const QImage argb = image.convertToFormat(QImage::Format_ARGB32);
+    if (argb.isNull() || argb.sizeInBytes() > UINT_MAX) {
+        if (errorOut) *errorOut = QStringLiteral("图像过大或无法分配编码缓冲区。");
+        return false;
+    }
     const UINT w = static_cast<UINT>(argb.width());
     const UINT h = static_cast<UINT>(argb.height());
-    frameEncode->SetSize(w, h);
-
-    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
-    frameEncode->SetPixelFormat(&pf);
-
     const UINT stride = static_cast<UINT>(argb.bytesPerLine());
-    const UINT bufSize = stride * h;
-    if (FAILED(frameEncode->WritePixels(h, stride, bufSize, const_cast<BYTE*>(argb.constBits())))) {
+    const UINT bufSize = static_cast<UINT>(argb.sizeInBytes());
+    WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frameEncode->SetSize(w, h)) || FAILED(frameEncode->SetPixelFormat(&pf))) {
+        if (errorOut) *errorOut = QStringLiteral("编码器不支持图像尺寸或像素格式。");
+        return false;
+    }
+
+    // SetPixelFormat is a negotiation. Never feed BGRA bytes to a 24-bit encoder.
+    HRESULT write;
+    if (pf == GUID_WICPixelFormat32bppBGRA) {
+        write = frameEncode->WritePixels(h, stride, bufSize, const_cast<BYTE*>(argb.constBits()));
+    } else {
+        ComPtr<IWICBitmap> bitmap;
+        ComPtr<IWICBitmapSource> converted;
+        write = factory->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGRA, stride, bufSize,
+                                                const_cast<BYTE*>(argb.constBits()), &bitmap);
+        if (SUCCEEDED(write)) write = WICConvertBitmapSource(pf, bitmap.Get(), &converted);
+        if (SUCCEEDED(write)) write = frameEncode->WriteSource(converted.Get(), nullptr);
+    }
+    if (FAILED(write)) {
         if (errorOut) *errorOut = QStringLiteral("写入像素数据失败。");
         return false;
     }

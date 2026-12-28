@@ -6,6 +6,7 @@
 #endif
 
 #include "core/IrisRegistrySpec.h"
+#include "core/HostPipe.h"
 
 #include <windows.h>
 #include <shellapi.h>
@@ -39,78 +40,73 @@ std::string wideToUtf8(const std::wstring& w) {
 }
 
 std::wstring quoteArg(const std::wstring& arg) {
-    if (arg.empty()) return L"\"\"";
-    if (arg.find_first_of(L" \t\"") == std::wstring::npos) {
-        return arg;
-    }
+    if (!arg.empty() && arg.find_first_of(L" \t\"") == std::wstring::npos) return arg;
     std::wstring out = L"\"";
+    size_t slashes = 0;
     for (wchar_t c : arg) {
-        if (c == L'"') out += L"\\\"";
-        else out += c;
+        if (c == L'\\') {
+            ++slashes;
+            continue;
+        }
+        out.append(c == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+        slashes = 0;
+        out += c;
     }
+    out.append(slashes * 2, L'\\');
     out += L'"';
     return out;
 }
 
-// Try to forward OPEN request to an already-running warm IrisHost.exe via Named Pipe (< 1-5 ms)
-bool tryForwardToWarmHost(const std::wstring& targetAbsPath,
-                          const std::wstring& renderFlag,
-                          const std::wstring& warmLogPath,
+bool matchingHost(HANDLE pipe, const fs::path& hostExe) {
+    ULONG pid = 0;
+    if (!GetNamedPipeServerProcessId(pipe, &pid) || !pid) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t name[32768];
+    DWORD length = static_cast<DWORD>(std::size(name));
+    const bool same = QueryFullProcessImageNameW(process, 0, name, &length) &&
+        CompareStringOrdinal(name, length, hostExe.c_str(), -1, TRUE) == CSTR_EQUAL;
+    CloseHandle(process);
+    if (same) AllowSetForegroundWindow(pid);
+    return same;
+}
+
+bool tryForwardToWarmHost(const fs::path& hostExe, const std::wstring& targetAbsPath,
+                          const std::wstring& renderFlag, const std::wstring& warmLogPath,
                           ULONGLONG launcherStartTickMs) {
-    HANDLE hPipe = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        hPipe = CreateFileW(
-            iris::regspec::kWarmHostPipeName,
-            GENERIC_READ | GENERIC_WRITE,
-            0,
-            nullptr,
-            OPEN_EXISTING,
-            0,
-            nullptr);
-        if (hPipe != INVALID_HANDLE_VALUE) {
-            break;
+    // The last field identifies retries from this launch, not separate double-clicks.
+    const auto line = wideToUtf8(L"OPEN\t" + renderFlag + L"\t" + std::to_wstring(launcherStartTickMs) +
+        L"\t" + warmLogPath + L"\t" + targetAbsPath + L"\t" + std::to_wstring(GetCurrentProcessId()) + L"\n");
+    if (line.empty() || line.size() > iris::ipc::kMaxRequest) return false;
+
+    // Waiting for a busy instance does not consume a delivery attempt. Keep
+    // the cold path immediate when there is no resident host.
+    const ULONGLONG busyDeadline = GetTickCount64() + 120;
+    for (int attempt = 0; attempt < 2; ) {
+        HANDLE pipe = CreateFileW(iris::regspec::kWarmHostPipeName, GENERIC_READ | GENERIC_WRITE,
+                                  0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED |
+                                  SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
+        if (pipe == INVALID_HANDLE_VALUE) {
+            if (GetLastError() != ERROR_PIPE_BUSY) return false;
+            const auto now = GetTickCount64();
+            if (now >= busyDeadline || !WaitNamedPipeW(iris::regspec::kWarmHostPipeName,
+                                                       static_cast<DWORD>(busyDeadline - now))) return false;
+            continue;
         }
-        if (GetLastError() == ERROR_PIPE_BUSY) {
-            if (!WaitNamedPipeW(iris::regspec::kWarmHostPipeName, 120)) {
-                return false;
-            }
-        } else {
+        if (!matchingHost(pipe, hostExe)) {
+            CloseHandle(pipe);
             return false;
         }
+        ++attempt;
+        HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        std::string ack;
+        const bool ok = event && iris::ipc::send(pipe, event, line, 400) &&
+                        iris::ipc::readLine(pipe, event, ack, 16, 400) && ack == "OK";
+        if (event) CloseHandle(event);
+        CloseHandle(pipe);
+        if (ok) return true;
     }
-    if (hPipe == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-
-    // Grant foreground activation permission to the warm host BEFORE it shows the window!
-    ULONG serverPid = 0;
-    if (GetNamedPipeServerProcessId(hPipe, &serverPid) && serverPid != 0) {
-        AllowSetForegroundWindow(serverPid);
-    } else {
-        AllowSetForegroundWindow(ASFW_ANY);
-    }
-
-    // Protocol (single UTF-8 line):
-    // OPEN\t<render:auto|cpu|gpu>\t<startTickMs>\t<warmLogPath>\t<absTargetPath>\n
-    std::wstring line = L"OPEN\t" + renderFlag + L"\t" + std::to_wstring(launcherStartTickMs) +
-                        L"\t" + warmLogPath + L"\t" + targetAbsPath + L"\n";
-    const std::string utf8 = wideToUtf8(line);
-
-    DWORD written = 0;
-    const BOOL writeOk = WriteFile(hPipe, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-    if (!writeOk || written != utf8.size()) {
-        CloseHandle(hPipe);
-        return false;
-    }
-    FlushFileBuffers(hPipe);
-
-    // Wait briefly for tiny "OK\n" ack so we know the warm host accepted the request
-    char ackBuf[16] = {};
-    DWORD readBytes = 0;
-    const BOOL readOk = ReadFile(hPipe, ackBuf, sizeof(ackBuf) - 1, &readBytes, nullptr);
-    CloseHandle(hPipe);
-
-    return readOk && readBytes >= 2 && ackBuf[0] == 'O' && ackBuf[1] == 'K';
+    return false;
 }
 
 int spawnHostProcess(const fs::path& hostExe,
@@ -161,10 +157,11 @@ int spawnHostProcess(const fs::path& hostExe,
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    const ULONGLONG startTickMs = GetTickCount64();
+    const ULONGLONG startTickMs = iris::ipc::preciseTickMs();
 
-    wchar_t selfBuf[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, selfBuf, MAX_PATH);
+    wchar_t selfBuf[32768]{};
+    const auto len = GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
+    if (!len || len >= std::size(selfBuf)) return 1;
     const fs::path selfExe = fs::path(selfBuf).lexically_normal();
     const fs::path hostExe = selfExe.parent_path() / iris::regspec::kHostExeName;
 
@@ -193,6 +190,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                        lower == L"--version" || lower == L"-v") {
                 bypassIpc = true;
             } else if (lower == L"--wait") {
+                forwardArgs.pop_back();
                 waitForHost = true;
             } else if (lower == L"--startup-log") {
                 bypassIpc = true;
@@ -202,7 +200,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 }
             } else if (lower == L"--warm-log") {
                 if (i + 1 < argc) {
-                    warmLogPath = argv[++i];
+                    std::error_code ec;
+                    const auto rawLog = std::wstring(argv[++i]);
+                    const auto absoluteLog = fs::absolute(rawLog, ec);
+                    warmLogPath = ec ? rawLog : absoluteLog.lexically_normal().wstring();
                     forwardArgs.push_back(warmLogPath);
                 }
             } else if (lower == L"--delay-ms") {
@@ -222,10 +223,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     if (!bypassIpc) {
-        if (tryForwardToWarmHost(targetPath, renderFlag, warmLogPath, startTickMs)) {
+        if (tryForwardToWarmHost(hostExe, targetPath, renderFlag, warmLogPath, startTickMs)) {
             return 0;
         }
     }
 
+    if (!warmLogPath.empty()) SetEnvironmentVariableW(L"IRIS_LAUNCH_TICK", std::to_wstring(startTickMs).c_str());
     return spawnHostProcess(hostExe, forwardArgs, waitForHost);
 }

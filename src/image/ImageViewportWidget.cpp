@@ -60,6 +60,7 @@ void ImageViewportWidget::rebuildCanvas(bool useGpu) {
     if (m_activeCanvas) {
         QWidget* oldW = m_activeCanvas->widget();
         hadFocus = oldW->hasFocus();
+        disconnect(oldW, nullptr, this, nullptr);
         m_layout->removeWidget(oldW);
         oldW->deleteLater();
         m_activeCanvas = nullptr;
@@ -74,11 +75,13 @@ void ImageViewportWidget::rebuildCanvas(bool useGpu) {
         connect(gpu, &GpuImageCanvas::rendererInfoReady, this, [this](const QString& name) {
             emit renderBackendChanged(name, true);
         });
+        connect(gpu, &GpuImageCanvas::imagePainted, this, &ImageViewportWidget::imagePainted);
         m_activeCanvas = gpu;
         m_layout->addWidget(gpu);
         m_layout->setCurrentWidget(gpu);
     } else {
         auto* cpu = new CpuImageCanvas(&m_interaction, this);
+        connect(cpu, &CpuImageCanvas::imagePainted, this, &ImageViewportWidget::imagePainted);
         m_activeCanvas = cpu;
         m_layout->addWidget(cpu);
         m_layout->setCurrentWidget(cpu);
@@ -118,6 +121,17 @@ void ImageViewportWidget::setImage(const QImage& image, bool resetView, bool ref
     }
 }
 
+void ImageViewportWidget::upgradeImage(const QImage& image) {
+    auto& state = m_interaction.state();
+    m_interaction.stopZoomAnimation();
+    if (state.fitMode == FitMode::Custom && !state.image.isNull() && !image.isNull()) {
+        // Pan is measured in viewport pixels. Preserve the displayed width and anchor.
+        state.zoom *= double(state.image.width()) / image.width();
+        emit zoomChanged(state.zoom);
+    }
+    setImage(image, state.fitMode == FitMode::FitToWindow);
+}
+
 void ImageViewportWidget::setPreviewRotation(double degrees) {
     if (std::fabs(m_interaction.state().previewRotationDeg - degrees) < 1e-4) {
         return;
@@ -129,6 +143,7 @@ void ImageViewportWidget::setPreviewRotation(double degrees) {
 }
 
 void ImageViewportWidget::setColorAdjustments(const ColorAdjustments& adj) {
+    if (m_interaction.state().colorAdj.isIdentity() && adj.isIdentity()) return;
     m_interaction.state().colorAdj = adj;
     if (m_activeCanvas) {
         m_activeCanvas->onColorAdjustmentsUpdated();
@@ -147,6 +162,7 @@ void ImageViewportWidget::setWheelActionMode(WheelActionMode mode) {
 }
 
 void ImageViewportWidget::setTool(CanvasTool tool) {
+    if (m_interaction.state().tool == tool && tool != CanvasTool::Crop) return;
     m_interaction.state().tool = tool;
     if (tool == CanvasTool::Crop) {
         m_interaction.initDefaultCropRect();

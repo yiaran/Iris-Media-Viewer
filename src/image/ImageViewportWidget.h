@@ -26,6 +26,8 @@ public:
     bool isUsingHardwareAcceleration() const;
 
     void setImage(const QImage& image, bool resetView = true, bool refitIfSizeChanged = false);
+    void resetInteraction() { m_interaction.resetTransientState(); }
+    void upgradeImage(const QImage& image);
     void setColorAdjustments(const ColorAdjustments& adj);
     void setPreviewRotation(double degrees);
     double previewRotation() const { return m_interaction.state().previewRotationDeg; }
@@ -48,6 +50,7 @@ public:
     FitMode currentFitMode() const { return m_interaction.state().fitMode; }
 
 signals:
+    void imagePainted();
     void zoomChanged(double zoom);
     void navigateRequested(int delta);
     void annotationCompleted(const iris::AnnotationItem& item);

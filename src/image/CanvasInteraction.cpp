@@ -88,6 +88,16 @@ void CanvasInteraction::zoomByFactor(double factor, const QPointF& anchorWidgetP
     setZoom(m_state.zoom * factor, anchorWidgetPos, viewportSize);
 }
 
+void CanvasInteraction::resetTransientState() {
+    stopZoomAnimation();
+    m_panning = false;
+    m_activeCropHandle = CropHandle::None;
+    m_drawingAnnot = false;
+    m_draftAnnot = {};
+    m_hoverInside = false;
+    m_hoverImgPixel = {-1, -1};
+}
+
 void CanvasInteraction::stopZoomAnimation() {
     if (m_zoomAnimating) {
         m_zoomAnimTimer.stop();
@@ -520,6 +530,9 @@ void CanvasInteraction::handleMousePress(QMouseEvent* e, QWidget* host) {
         break;
     case CanvasTool::AnnotateMosaic:
         m_draftAnnot.type = AnnotationType::Mosaic;
+        // Match the minimum eight-pixel stroke shown by the preview when zoomed out.
+        m_draftAnnot.strokeWidth = std::max(m_draftAnnot.strokeWidth,
+            int(std::ceil(4.0 / (3.0 * std::max(m_state.zoom, 0.001)))));
         m_draftAnnot.points.append(imgPos);
         break;
     default:
@@ -635,6 +648,10 @@ void CanvasInteraction::handleMouseRelease(QMouseEvent* e, QWidget* host) {
 
     if (m_drawingAnnot && e->button() == Qt::LeftButton) {
         m_drawingAnnot = false;
+        if (host && (m_draftAnnot.type == AnnotationType::Brush || m_draftAnnot.type == AnnotationType::Mosaic)) {
+            const QPointF end = widgetToImage(e->position(), host->size());
+            if (m_draftAnnot.points.isEmpty() || end != m_draftAnnot.points.last()) m_draftAnnot.points.append(end);
+        }
         const bool meaningful =
             (m_draftAnnot.type == AnnotationType::Brush || m_draftAnnot.type == AnnotationType::Mosaic)
                 ? !m_draftAnnot.points.isEmpty()

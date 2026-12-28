@@ -1,14 +1,13 @@
 #pragma once
 
-#include "core/MediaTypes.h"
+#include "core/MediaListModel.h"
 
-#include <QVector>
 #include <QWidget>
 
 class QComboBox;
 class QLabel;
 class QLineEdit;
-class QListWidget;
+class QListView;
 
 namespace iris {
 
@@ -16,10 +15,10 @@ class PlaylistPanel : public QWidget {
     Q_OBJECT
 
 public:
-    explicit PlaylistPanel(QWidget* parent = nullptr);
+    explicit PlaylistPanel(MediaListModel* files, QWidget* parent = nullptr);
 
-    void setEntries(const QVector<MediaEntry>& allEntries, const QString& activePath);
-    void setActivePath(const QString& activePath);
+    void setActiveIndex(int index);
+    const PlaylistFilter& filter() const { return m_filter; }
     MediaFilter activeFilter() const;
 
 signals:
@@ -35,11 +34,10 @@ private:
     QComboBox* m_filterCombo = nullptr;
     QLineEdit* m_searchEdit = nullptr;
     QLabel* m_countLabel = nullptr;
-    QListWidget* m_list = nullptr;
+    QListView* m_list = nullptr;
 
-    QVector<MediaEntry> m_allEntries;
-    QString m_activePath;
-    bool m_suppress = false;
+    PlaylistFilter m_filter;
+    int m_activeIndex = -1;
 };
 
 } // namespace iris

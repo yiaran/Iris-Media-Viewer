@@ -17,7 +17,8 @@ constexpr int kMaxSettledCacheDim = 3840;
 constexpr qint64 kAsyncSettlePixelThreshold = 1920LL * 1080LL;
 
 // Fast 2x2 box-filter half-resolution downsampler (~2-3 ms on 4K images in Release)
-QImage downsampleHalfBox(const QImage& src) {
+QImage downsampleHalfBox(const QImage& src, const std::atomic<quint64>* generation = nullptr,
+                         quint64 expected = 0) {
     if (src.isNull() || src.width() < 2 || src.height() < 2) {
         return src;
     }
@@ -27,6 +28,7 @@ QImage downsampleHalfBox(const QImage& src) {
         ? src
         : src.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 
+    if (in.isNull()) return {};
     const int dstW = std::max(1, in.width() / 2);
     const int dstH = std::max(1, in.height() / 2);
     QImage out(dstW, dstH, in.format());
@@ -35,6 +37,8 @@ QImage downsampleHalfBox(const QImage& src) {
     }
 
     for (int y = 0; y < dstH; ++y) {
+        if (generation && (y % 32 == 0) && generation->load(std::memory_order_relaxed) != expected)
+            return {};
         const QRgb* row0 = reinterpret_cast<const QRgb*>(in.constScanLine(y * 2));
         const QRgb* row1 = reinterpret_cast<const QRgb*>(in.constScanLine(y * 2 + 1));
         QRgb* dst = reinterpret_cast<QRgb*>(out.scanLine(y));
@@ -63,6 +67,10 @@ CpuImageCanvas::CpuImageCanvas(CanvasInteraction* interaction, QWidget* parent)
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
     setAttribute(Qt::WA_OpaquePaintEvent, true);
+
+    m_settleDelay.setSingleShot(true);
+    m_settleDelay.setInterval(32);
+    connect(&m_settleDelay, &QTimer::timeout, this, [this] { update(); });
 
     m_fullResDebounce.setSingleShot(true);
     m_fullResDebounce.setInterval(120);
@@ -149,7 +157,9 @@ void CpuImageCanvas::scheduleAsyncSettledCache(const QImage& src, const QSize& t
             if (!alive->load(std::memory_order_acquire) || genPtr->load(std::memory_order_relaxed) != gen) {
                 return;
             }
-            working = downsampleHalfBox(working);
+            const auto half = downsampleHalfBox(working, genPtr.get(), gen);
+            if (half.isNull() || half.size() == working.size()) return;
+            working = half;
         }
         QImage crisp = working.scaled(targetPhys, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         if (!alive->load(std::memory_order_acquire) || genPtr->load(std::memory_order_relaxed) != gen || crisp.isNull()) {
@@ -212,6 +222,14 @@ void CpuImageCanvas::updateAdjustedImages(bool fullResolution) {
 }
 
 void CpuImageCanvas::onImageUpdated() {
+    const auto& image = m_interaction->state().image;
+    m_pendingPaint = !image.isNull();
+    // A burst of page turns should not create a full-resolution scaling task per keystroke.
+    m_settleDelay.stop();
+    if (m_pendingPaint && qint64(image.width()) * image.height() > kAsyncSettlePixelThreshold) {
+        if (m_frameClock.isValid() && m_frameClock.elapsed() < 40) m_settleDelay.start();
+        m_frameClock.start();
+    } else m_frameClock.invalidate();
     m_fullResDebounce.stop();
     m_previewBase = QImage(); // Lazy: only built if user actually drags a color slider!
     invalidateRenderCaches();
@@ -283,6 +301,11 @@ void CpuImageCanvas::paintEvent(QPaintEvent* event) {
         p.drawImage(localRect, *mipImg);
         p.restore();
         m_interaction->paintOverlays(p, size());
+        if (m_pendingPaint) {
+            p.end();
+            m_pendingPaint = false;
+            emit imagePainted();
+        }
         return;
     }
 
@@ -310,7 +333,7 @@ void CpuImageCanvas::paintEvent(QPaintEvent* event) {
                 // Non-blocking Frame 1: draw fast immediately, sharpen asynchronously on worker thread!
                 drawImg = baseImg;
                 useSmooth = false;
-                scheduleAsyncSettledCache(*baseImg, targetPhys);
+                if (!m_settleDelay.isActive()) scheduleAsyncSettledCache(*baseImg, targetPhys);
             } else {
                 const QImage* mipSrc = selectMipSource(baseImg, physDstW, physDstH);
                 m_settledCache = mipSrc->scaled(targetPhys, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -341,6 +364,11 @@ void CpuImageCanvas::paintEvent(QPaintEvent* event) {
     }
 
     m_interaction->paintOverlays(p, size());
+    if (m_pendingPaint && !visibleDst.isEmpty()) {
+        p.end();
+        m_pendingPaint = false;
+        emit imagePainted();
+    }
 }
 
 void CpuImageCanvas::resizeEvent(QResizeEvent* event) {

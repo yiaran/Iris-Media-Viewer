@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(Iris
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Iris — 轻便高性能图片、视频与音频播放器"
     LANGUAGES CXX
 )
@@ -46,8 +46,12 @@ set(IRIS_ENGINE_SOURCES
     src/core/AppConfig.cpp
     src/core/MediaTypes.h
     src/core/MediaTypes.cpp
+    src/core/MediaListModel.h
+    src/core/MediaListModel.cpp
     src/core/FolderScanner.h
     src/core/FolderScanner.cpp
+    src/core/FileStamp.h
+    src/core/FileStamp.cpp
     src/core/FileOperations.h
     src/core/FileOperations.cpp
     src/core/UpdateChecker.h
@@ -59,6 +63,8 @@ set(IRIS_ENGINE_SOURCES
     src/image/ImageMetadata.cpp
     src/image/WicImageDecoder.h
     src/image/WicImageDecoder.cpp
+    src/image/AnimationStream.h
+    src/image/AnimationStream.cpp
     src/image/ImageLoader.h
     src/image/ImageLoader.cpp
     src/image/ImageCache.h
@@ -147,22 +153,17 @@ set(IRIS_UI_SOURCES
     src/ui/SettingsDialog.cpp
     src/ui/UpdateDialog.h
     src/ui/UpdateDialog.cpp
+    src/ui/LaunchMetrics.h
+    src/ui/LaunchMetrics.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
     src/ui/WarmHostManager.h
     src/ui/WarmHostManager.cpp
 
-    src/main.cpp
-    resources/iris.qrc
 )
 
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.rc")
-    list(APPEND IRIS_UI_SOURCES resources/app.rc)
-endif()
-
-qt_add_executable(IrisHost WIN32 ${IRIS_UI_SOURCES})
-
-target_link_libraries(IrisHost PRIVATE
+add_library(iris_ui STATIC ${IRIS_UI_SOURCES})
+target_link_libraries(iris_ui PUBLIC
     iris_core
     Qt6::OpenGL
     Qt6::OpenGLWidgets
@@ -171,8 +172,14 @@ target_link_libraries(IrisHost PRIVATE
     Qt6::MultimediaWidgets
 )
 
+qt_add_executable(IrisHost WIN32 src/main.cpp resources/iris.qrc)
+target_link_libraries(IrisHost PRIVATE iris_ui)
+
 if(WIN32)
-    target_link_libraries(IrisHost PRIVATE opengl32)
+    target_link_libraries(iris_ui PUBLIC opengl32 psapi)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/resources/app.rc")
+        target_sources(IrisHost PRIVATE resources/app.rc)
+    endif()
 endif()
 
 if(MSVC)
@@ -242,6 +249,7 @@ if(WIN32)
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(IrisUninstaller PRIVATE
+        bcrypt
         comctl32
         dwmapi
         shell32

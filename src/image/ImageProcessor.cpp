@@ -2,7 +2,11 @@
 
 #include "image/WicImageDecoder.h"
 
-#include <QCoreApplication>
+#include <QSaveFile>
+#include <QTemporaryFile>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -16,6 +20,7 @@
 #include <QtConcurrent>
 #include <algorithm>
 #include <cmath>
+#include <utility>
 #include <vector>
 
 namespace iris {
@@ -26,8 +31,7 @@ inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-void processBand(QImage* dst, const ColorAdjustments& adj, int yStart, int yEnd) {
-    const int width = dst->width();
+void processBand(uchar* pixels, qsizetype stride, int width, const ColorAdjustments& adj, int yStart, int yEnd) {
     const float contrastFactor = (adj.contrast >= 0.0f)
         ? (1.0f / std::max(0.05f, 1.0f - adj.contrast * 0.85f))
         : (1.0f + adj.contrast * 0.85f);
@@ -38,7 +42,7 @@ void processBand(QImage* dst, const ColorAdjustments& adj, int yStart, int yEnd)
     const float tempB = -adj.temperature * 0.14f;
 
     for (int y = yStart; y < yEnd; ++y) {
-        QRgb* line = reinterpret_cast<QRgb*>(dst->scanLine(y));
+        QRgb* line = reinterpret_cast<QRgb*>(pixels + y * stride);
         for (int x = 0; x < width; ++x) {
             const QRgb px = line[x];
             const int a = qAlpha(px);
@@ -102,7 +106,7 @@ void drawArrow(QPainter& p, const QPointF& start, const QPointF& end, int stroke
     p.setPen(pen);
     p.setBrush(color);
 
-    const double headLen = std::clamp(strokeWidth * 3.8, 12.0, std::min(48.0, len * 0.6));
+    const double headLen = std::min(len * 0.6, std::clamp(strokeWidth * 3.8, 12.0, 48.0));
     const double angle = std::atan2(diff.y(), diff.x());
     constexpr double kArrowSpread = 0.46; // ~26 deg
 
@@ -134,6 +138,11 @@ QImage ImageProcessor::applyColorAdjustments(const QImage& src, const ColorAdjus
         ? src.copy()
         : src.convertToFormat(QImage::Format_ARGB32);
 
+    if (working.isNull()) return {};
+    // Detach once. Each worker owns a disjoint band, with no mutable QImage calls.
+    uchar* const pixels = working.bits();
+    const qsizetype stride = working.bytesPerLine();
+    const int width = working.width();
     const int h = working.height();
     if (h >= 256) {
         const int bands = std::clamp(QThread::idealThreadCount(), 2, 16);
@@ -148,13 +157,13 @@ QImage ImageProcessor::applyColorAdjustments(const QImage& src, const ColorAdjus
         QtConcurrent::blockingMap(indices, [&](int b) {
             const int y0 = b * rowsPerBand;
             const int y1 = std::min(h, y0 + rowsPerBand);
-            processBand(&working, adj, y0, y1);
+            processBand(pixels, stride, width, adj, y0, y1);
         });
     } else {
-        processBand(&working, adj, 0, h);
+        processBand(pixels, stride, width, adj, 0, h);
     }
 
-    return working.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    return std::move(working).convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
 QImage ImageProcessor::crop(const QImage& src, const QRect& rect) {
@@ -184,7 +193,7 @@ QImage ImageProcessor::rotateArbitrary(const QImage& src, double angleDegrees) {
     QTransform tr;
     tr.rotate(angleDegrees);
     QImage out = src.transformed(tr, Qt::SmoothTransformation);
-    return out.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    return std::move(out).convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
 QImage ImageProcessor::flip(const QImage& src, bool horizontal, bool vertical) {
@@ -222,6 +231,7 @@ void ImageProcessor::applyMosaicRect(QImage& target, const QRect& region, int bl
         target = target.convertToFormat(QImage::Format_ARGB32_Premultiplied);
     }
 
+    if (target.isNull()) return;
     for (int by = clamped.top(); by <= clamped.bottom(); by += bs) {
         const int yEnd = std::min(clamped.bottom() + 1, by + bs);
         for (int bx = clamped.left(); bx <= clamped.right(); bx += bs) {
@@ -270,13 +280,14 @@ void ImageProcessor::applyMosaicStroke(QImage& target,
         target = target.convertToFormat(QImage::Format_ARGB32_Premultiplied);
     }
 
+    if (target.isNull()) return;
     const int imgW = target.width();
     const int imgH = target.height();
     QSet<quint64> visitedBlocks;
 
     // Snap every mosaic block to the global image grid and deduplicate visited blocks
     // so overlapping brush stamps produce crisp tiles instead of smeared averages.
-    for (const QPointF& pt : points) {
+    auto stamp = [&](const QPointF& pt) {
         const int left = std::clamp(static_cast<int>(pt.x()) - r, 0, imgW - 1);
         const int right = std::clamp(static_cast<int>(pt.x()) + r, 0, imgW - 1);
         const int top = std::clamp(static_cast<int>(pt.y()) - r, 0, imgH - 1);
@@ -324,6 +335,21 @@ void ImageProcessor::applyMosaicStroke(QImage& target,
                 }
             }
         }
+    };
+
+    // Mouse events may be coalesced. Cover the full line even at low zoom.
+    auto bounded = [imgW, imgH](QPointF pt) {
+        return QPointF(std::clamp(pt.x(), 0.0, double(imgW - 1)),
+                       std::clamp(pt.y(), 0.0, double(imgH - 1)));
+    };
+    QPointF prev = bounded(points.first());
+    stamp(prev);
+    for (qsizetype i = 1; i < points.size(); ++i) {
+        const QPointF next = bounded(points[i]);
+        const QPointF d = next - prev;
+        const int steps = std::max(1, int(std::ceil(std::hypot(d.x(), d.y()) / r)));
+        for (int step = 1; step <= steps; ++step) stamp(prev + d * (double(step) / steps));
+        prev = next;
     }
 }
 
@@ -336,6 +362,7 @@ QImage ImageProcessor::applyAnnotation(const QImage& src, const AnnotationItem& 
         ? src.copy()
         : src.convertToFormat(QImage::Format_ARGB32_Premultiplied);
 
+    if (out.isNull()) return {};
     if (item.type == AnnotationType::Mosaic) {
         if (!item.points.isEmpty()) {
             applyMosaicStroke(out, item.points, std::max(8, item.strokeWidth * 3), item.mosaicBlockSize);
@@ -441,7 +468,8 @@ bool ImageProcessor::saveImage(const QImage& image,
                                const QString& targetPath,
                                const QString& formatOverride,
                                int quality,
-                               QString* errorOut) {
+                               QString* errorOut,
+                               const FileStamp* expectedTarget) {
     if (image.isNull()) {
         if (errorOut) *errorOut = QStringLiteral("图像为空，无法保存。");
         return false;
@@ -456,17 +484,24 @@ bool ImageProcessor::saveImage(const QImage& image,
         fmt = QStringLiteral("jpg");
     }
 
-    // Write to a sibling temp file first for crash-safe atomic replacement
-    const QString tempPath = fi.absolutePath() + QLatin1Char('/') +
-                             QStringLiteral(".iris_tmp_%1.%2")
-                                 .arg(QCoreApplication::applicationPid())
-                                 .arg(fmt);
+    const QString absTarget = fi.absoluteFilePath();
+    const FileStamp original = expectedTarget ? *expectedTarget : FileStamp::read(absTarget);
+    const auto unchanged = [&]() {
+        if (FileStamp::read(absTarget) == original) return true;
+        if (errorOut) *errorOut = QStringLiteral("文件已被修改或移走，请另存副本以避免覆盖其他改动。");
+        return false;
+    };
+    if (!unchanged()) return false;
 
     QImage toSave = image;
     if (fmt == QStringLiteral("jpg") || fmt == QStringLiteral("bmp")) {
         // Composite transparency onto white background for opaque formats
         if (toSave.hasAlphaChannel()) {
             QImage opaque(toSave.size(), QImage::Format_RGB32);
+            if (opaque.isNull()) {
+                if (errorOut) *errorOut = QStringLiteral("没有足够内存导出图像。");
+                return false;
+            }
             opaque.fill(Qt::white);
             QPainter p(&opaque);
             p.drawImage(0, 0, toSave);
@@ -475,65 +510,52 @@ bool ImageProcessor::saveImage(const QImage& image,
         }
     }
 
-    bool wrote = false;
-    QString errMsg;
     const QByteArray fmtBytes = fmt.toLatin1();
-
     if (QImageWriter::supportedImageFormats().contains(fmtBytes)) {
-        QImageWriter writer(tempPath, fmtBytes);
-        if (fmt == QStringLiteral("jpg") || fmt == QStringLiteral("webp")) {
-            writer.setQuality(std::clamp(quality, 1, 100));
+        QSaveFile file(absTarget);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly)) {
+            if (errorOut) *errorOut = file.errorString();
+            return false;
         }
-        wrote = writer.write(toSave);
-        if (!wrote) {
-            errMsg = writer.errorString();
+        {
+            QImageWriter writer(&file, fmtBytes);
+            if (fmt == QStringLiteral("jpg") || fmt == QStringLiteral("webp")) {
+                writer.setQuality(std::clamp(quality, 1, 100));
+            }
+            if (!writer.write(toSave)) {
+                if (errorOut) *errorOut = writer.errorString();
+                file.cancelWriting();
+                return false;
+            }
         }
-    }
-
-    if (!wrote) {
-        // Fallback to Windows WIC (handles TIFF cleanly even without qtimageformats)
-        wrote = WicImageDecoder::encode(toSave, tempPath, fmt, quality, &errMsg);
-    }
-
-    if (!wrote) {
-        QFile::remove(tempPath);
-        if (errorOut) {
-            *errorOut = errMsg.isEmpty() ? QStringLiteral("写入图像文件失败。") : errMsg;
-        }
+        if (!unchanged()) return false;
+        if (file.commit()) return true;
+        if (errorOut) *errorOut = file.errorString();
         return false;
     }
 
-    const QString absTarget = fi.absoluteFilePath();
-    if (QFile::exists(absTarget)) {
-        const QString backupPath = absTarget + QStringLiteral(".iris_bak");
-        QFile::remove(backupPath);
-        if (!QFile::rename(absTarget, backupPath)) {
-            QFile::remove(tempPath);
-            if (errorOut) {
-                *errorOut = QStringLiteral("无法替换目标文件，文件可能正被其他程序占用。");
-            }
-            return false;
-        }
-        if (!QFile::rename(tempPath, absTarget)) {
-            QFile::rename(backupPath, absTarget);
-            QFile::remove(tempPath);
-            if (errorOut) {
-                *errorOut = QStringLiteral("替换目标文件失败，已恢复原文件。");
-            }
-            return false;
-        }
-        QFile::remove(backupPath);
-    } else {
-        if (!QFile::rename(tempPath, absTarget)) {
-            QFile::remove(tempPath);
-            if (errorOut) {
-                *errorOut = QStringLiteral("无法创建目标文件：%1").arg(absTarget);
-            }
-            return false;
-        }
+#ifdef Q_OS_WIN
+    // WIC takes a filename. Replace from the same volume without moving the original away.
+    QTemporaryFile tmp(fi.absolutePath() + QStringLiteral("/.iris-XXXXXX.tmp"));
+    if (!tmp.open()) {
+        if (errorOut) *errorOut = tmp.errorString();
+        return false;
     }
-
-    return true;
+    const QString temp = tmp.fileName();
+    tmp.close();
+    if (!WicImageDecoder::encode(toSave, temp, fmt, quality, errorOut) || !unchanged()) return false;
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (original.valid() ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (MoveFileExW(QDir::toNativeSeparators(temp).toStdWString().c_str(),
+                    QDir::toNativeSeparators(absTarget).toStdWString().c_str(), flags)) {
+        tmp.setAutoRemove(false);
+        return true;
+    }
+    if (errorOut) *errorOut = QStringLiteral("无法提交图像文件，系统错误 %1。").arg(GetLastError());
+#else
+    if (errorOut) *errorOut = QStringLiteral("不支持此导出格式。");
+#endif
+    return false;
 }
 
 } // namespace iris

@@ -2,12 +2,15 @@
 
 #include "core/MediaTypes.h"
 
+#include <QHash>
 #include <QObject>
 #include <QVector>
 #include <atomic>
 #include <memory>
 
 namespace iris {
+
+using PathIndex = QHash<QString, int>;
 
 class FolderScanner : public QObject {
     Q_OBJECT
@@ -28,7 +31,7 @@ signals:
     void scanFinished(const QString& dirPath,
                       const QVector<iris::MediaEntry>& entries,
                       int focusIndex,
-                      quint64 generation);
+                      quint64 generation, const iris::PathIndex& paths);
 
 private:
     std::shared_ptr<std::atomic<quint64>> m_generation = std::make_shared<std::atomic<quint64>>(0);

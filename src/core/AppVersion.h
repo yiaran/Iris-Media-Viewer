@@ -6,7 +6,7 @@
 namespace iris::appinfo {
 
 inline constexpr const char* kAppName = "Iris";
-inline constexpr const char* kAppVersion = "1.0.0";
+inline constexpr const char* kAppVersion = "1.1.0";
 
 // 默认 GitHub 检查更新仓库（也可在设置页「关于与更新」中修改）
 inline constexpr const char* kDefaultGithubRepoSlug = "yiaran/Iris-Media-Viewer";

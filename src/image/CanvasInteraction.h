@@ -42,6 +42,7 @@ public:
     void zoomByFactorSmooth(double factor, const QPointF& anchorWidgetPos, const QSize& viewportSize);
     void setZoom(double newZoom, const QPointF& anchorWidgetPos, const QSize& viewportSize);
     void stopZoomAnimation();
+    void resetTransientState();
 
     // Crop controls
     void initDefaultCropRect();

@@ -4,6 +4,7 @@
 #include "core/FolderScanner.h"
 #include "core/MediaTypes.h"
 #include "core/UpdateChecker.h"
+#include "image/AnimationStream.h"
 #include "image/EditCommands.h"
 #include "image/ImageCache.h"
 #include "image/ImageLoader.h"
@@ -19,6 +20,9 @@
 #include <QTemporaryDir>
 #include <QtTest>
 #include <memory>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 using namespace iris;
 
@@ -293,6 +297,238 @@ private slots:
         const QColor c0 = img.pixelColor(48, 48);
         QCOMPARE(img.pixelColor(55, 55), c0);
         QCOMPARE(img.pixelColor(63, 63), c0);
+    }
+
+    void testVersionedAtomicSave() {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("original.png");
+        const QString backup = path + ".iris_bak";
+        const auto image = makeTestPhoto(320, 200);
+        QVERIFY(image.save(path));
+        QFile oldBackup(backup);
+        QVERIFY(oldBackup.open(QIODevice::WriteOnly));
+        oldBackup.write("user backup");
+        oldBackup.close();
+        const FileStamp before = FileStamp::read(path);
+        QVERIFY(before.valid());
+        QString error;
+        QVERIFY(ImageProcessor::saveImage(makeTestPhoto(64, 128), path, "png", 90, &error, &before));
+        QCOMPARE(QImage(path).size(), QSize(64, 128));
+        QVERIFY(!ImageProcessor::saveImage(image, path, "png", 90, &error, &before));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!ImageProcessor::saveImage(image, path, "unavailable-codec", 90, &error));
+        QCOMPARE(QImage(path).size(), QSize(64, 128));
+        QVERIFY(oldBackup.open(QIODevice::ReadOnly));
+        QCOMPARE(oldBackup.readAll(), QByteArray("user backup"));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).size(), 2);
+    }
+
+    void testCannotOverwriteLockedFile() {
+#ifdef Q_OS_WIN
+        QTemporaryDir dir;
+        const QString path = dir.filePath("locked.png");
+        QVERIFY(makeTestPhoto(320, 200).save(path));
+        const auto before = FileStamp::read(path);
+        const auto native = QDir::toNativeSeparators(path).toStdWString();
+        const HANDLE reader = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(reader != INVALID_HANDLE_VALUE);
+        QString error;
+        const bool saved = ImageProcessor::saveImage(makeTestPhoto(80, 70), path, "png", 90, &error, &before);
+        CloseHandle(reader);
+        QVERIFY(!saved);
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(QImage(path).size(), QSize(320, 200));
+        QVERIFY(before == FileStamp::read(path));
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden).size(), 1);
+#endif
+    }
+
+    void testWicEncoderNegotiatedPixelFormat() {
+#ifdef Q_OS_WIN
+        QTemporaryDir dir;
+        const auto photo = makeTestPhoto(320, 200);
+        for (auto format : {"jpg", "png", "tiff", "bmp"}) {
+            QString err;
+            const QString path = dir.filePath(QStringLiteral("wic.") + format);
+            QVERIFY2(WicImageDecoder::encode(photo, path, format, 95, &err), qPrintable(err));
+            const auto decoded = WicImageDecoder::decode(path);
+            QVERIFY2(decoded.ok, qPrintable(decoded.errorMessage));
+            QCOMPARE(decoded.image.size(), photo.size());
+            for (const QPoint pt : {QPoint(15, 15), QPoint(50, 140), QPoint(290, 180)}) {
+                const QColor a = photo.pixelColor(pt);
+                const QColor b = decoded.image.pixelColor(pt);
+                QVERIFY(std::abs(a.red() - b.red()) < 6);
+                QVERIFY(std::abs(a.green() - b.green()) < 6);
+                QVERIFY(std::abs(a.blue() - b.blue()) < 6);
+            }
+        }
+#endif
+    }
+
+    void testThumbnailSubscriptions() {
+        QTemporaryDir dir;
+        ImageCache cache;
+        auto a = std::make_shared<std::atomic<quint64>>(0);
+        auto b = std::make_shared<std::atomic<quint64>>(0);
+        const QString first = dir.filePath("one.jpg");
+        const QString second = dir.filePath("two.jpg");
+        const QString third = dir.filePath("three.jpg");
+        for (const auto& path : {first, second, third}) QVERIFY(makeTestPhoto(200, 100).save(path));
+        QSignalSpy ready(&cache, &ImageCache::thumbnailReady);
+        cache.requestVisibleThumbnails({first, second}, {60, 40}, a);
+        cache.requestVisibleThumbnails({second}, {60, 40}, b);
+        cache.requestVisibleThumbnails({third}, {60, 40}, a);
+        QTRY_COMPARE(ready.size(), 2);
+        QVERIFY(!cache.getThumbnail(first));
+        QVERIFY(cache.getThumbnail(second));
+        QVERIFY(cache.getThumbnail(third));
+        cache.clearThumbnails();
+        QCOMPARE(cache.currentBytesUsed(), 0);
+    }
+
+    void testNoRefillFromPreviewAfterClear() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("large.jpg");
+        QVERIFY(makeTestPhoto(5120, 540).save(path));
+        ImageCache cache;
+        QSignalSpy first(&cache, &ImageCache::imageReady);
+        QSignalSpy full(&cache, &ImageCache::imageUpgraded);
+        cache.requestImage(path, 1);
+        cache.clear();
+        QTRY_COMPARE_WITH_TIMEOUT(full.size(), 1, 5000);
+        QVERIFY(first.first().at(1).value<LoadedImage>().needsStage2Upgrade());
+        QVERIFY(full.first().at(1).value<LoadedImage>().ok);
+        QCOMPARE(cache.currentBytesUsed(), 0);
+    }
+
+    void testFormatAwarePreview() {
+        QTemporaryDir dir;
+        const auto image = makeTestPhoto(3840, 2161);
+        for (auto format : {"png", "jpg"}) {
+            const QString path = dir.filePath(QString("over4k.") + format);
+            QVERIFY(image.save(path));
+            auto first = ImageLoader::loadFastFirstStage(path);
+            QVERIFY(first.ok);
+            QVERIFY(!first.needsStage2Upgrade());
+            QCOMPARE(first.image.size(), image.size());
+        }
+    }
+
+    void testAlphaPngKeepsPremultipliedPixels() {
+        QTemporaryDir dir;
+        const auto file = dir.filePath("alpha.png");
+        QImage src(257, 263, QImage::Format_ARGB32);
+        for (int y = 0; y < src.height(); ++y)
+            for (int x = 0; x < src.width(); ++x)
+                src.setPixel(x, y, qRgba(x % 256, y % 256, 37, (x + y) % 256));
+        QVERIFY(src.save(file));
+        const auto image = ImageLoader::loadFastFirstStage(file);
+        QVERIFY(image.ok && !image.isProgressivePreview && !image.isAnimated());
+        QCOMPARE(image.totalFrameCount, 1);
+        QCOMPARE(image.image.format(), QImage::Format_ARGB32_Premultiplied);
+        QCOMPARE(image.image, src.convertToFormat(QImage::Format_ARGB32_Premultiplied));
+        const auto before = image.image.copy();
+        ColorAdjustments adj;
+        adj.brightness = 0.2f;
+        const auto adjusted = ImageProcessor::applyColorAdjustments(image.image, adj);
+        QCOMPARE(image.image, before);
+        QCOMPARE(adjusted.format(), QImage::Format_ARGB32_Premultiplied);
+        QVERIFY(adjusted != image.image);
+        for (int y = 0; y < src.height(); ++y)
+            for (int x = 0; x < src.width(); ++x)
+                QVERIFY(qAlpha(adjusted.pixel(x, y)) == qAlpha(src.pixel(x, y)));
+    }
+
+    void testSparseMosaic() {
+        QImage image(256, 48, QImage::Format_ARGB32_Premultiplied);
+        for (int y = 0; y < image.height(); ++y)
+            for (int x = 0; x < image.width(); ++x)
+                image.setPixel(x, y, (x + y) % 2 ? qRgb(255, 255, 255) : qRgb(0, 0, 0));
+        const auto original = image;
+        ImageProcessor::applyMosaicStroke(image, {{4, 24}, {250, 24}}, 6, 8);
+        for (int x = 5; x < 250; ++x) {
+            int c = qRed(image.pixel(x, 24));
+            QVERIFY(c == 127 || c == 128);
+            QCOMPARE(image.pixel(x, 0), original.pixel(x, 0));
+        }
+    }
+
+    void testCacheBudgetInvalidationAndSharing() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("test.png");
+        QVERIFY(makeTestPhoto(320, 200).save(path));
+        ImageCache cache;
+        cache.setMemoryBudgetMB(64);
+        auto tooLarge = ImageLoader::load(path);
+        tooLarge.image = QImage(4097, 4097, QImage::Format_RGB32);
+        cache.put(path, tooLarge);
+        QCOMPARE(cache.cachedCount(), 0);
+        auto first = std::make_shared<std::atomic<quint64>>(1);
+        auto second = std::make_shared<std::atomic<quint64>>(1);
+        QSignalSpy results(&cache, &ImageCache::imageReady);
+        cache.requestImage(path, 1, first);
+        cache.requestImage(path, 1, second);
+        cache.cancelRequests(first);
+        cache.clear();
+        QTRY_COMPARE(results.count(), 1);
+        QCOMPARE(results.first().at(3).value<ImageCache::Tracker>(), second);
+        QCOMPARE(cache.cachedCount(), 0);
+        cache.requestImage(path, 2, second);
+        QTRY_COMPARE(results.count(), 2);
+        QVERIFY(cache.get(path).has_value());
+        QSignalSpy thumbs(&cache, &ImageCache::thumbnailReady);
+        cache.requestThumbnail(path, {70, 70});
+        QTRY_COMPARE(thumbs.count(), 1);
+        QVERIFY(cache.getThumbnail(path).has_value());
+        QSignalSpy staleThumbnail(&cache, &ImageCache::thumbnailInvalidated);
+        QVERIFY(makeTestPhoto(64, 80).save(path));
+        QVERIFY(!cache.get(path).has_value());
+        QCOMPARE(staleThumbnail.size(), 1);
+        QCOMPARE(staleThumbnail.first().first().toString(), path);
+        QVERIFY(!cache.getThumbnail(path).has_value());
+        cache.requestImage(path, 3, second);
+        cache.invalidate(path);
+        QTRY_COMPARE(results.count(), 3);
+        QVERIFY(!results.last().at(1).value<LoadedImage>().ok);
+        QCOMPARE(cache.cachedCount(), 0);
+    }
+
+    void testLongAnimationOnDemand() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("long.gif");
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        // GIF89a, 1x1 global black/white palette. Each frame is a complete 1-pixel LZW image.
+        file.write(QByteArray::fromHex("47494638396101000100800000000000ffffff"));
+        for (int i = 0; i < 602; ++i) {
+            file.write(QByteArray::fromHex("21f90400030000002c0000000001000100000202"));
+            file.write(QByteArray::fromHex(i % 2 ? "4c0100" : "440100"));
+        }
+        file.write(";");
+        file.close();
+        auto first = ImageLoader::loadFastFirstStage(path);
+        QVERIFY(first.ok && first.isAnimated());
+        QCOMPARE(first.totalFrameCount, 602);
+        QVERIFY(!first.needsStage2Upgrade());
+        QCOMPARE(first.estimatedBytes(), first.image.sizeInBytes());
+        first.stamp = FileStamp::read(path);
+        AnimationStream stream;
+        QSignalSpy failed(&stream, &AnimationStream::failed);
+        stream.start(first, 512);
+        QCOMPARE(stream.count(), 602);
+        for (int i : {1, 600, 601, 600, 2, 0}) {
+            stream.request(i);
+            QTRY_COMPARE(stream.index(), i);
+            QCOMPARE(stream.current().pixelColor(0, 0), QColor(i % 2 ? Qt::white : Qt::black));
+            QVERIFY(stream.historyBytes() <= 512);
+        }
+        QCOMPARE(failed.size(), 0);
+        stream.request(550);
+        stream.stop();
+        QCOMPARE(stream.count(), 0);
+        QCOMPARE(stream.historyBytes(), 0);
+        QVERIFY(stream.current().isNull());
     }
 
     void testAsyncCancellationAndDirectionPreload() {
