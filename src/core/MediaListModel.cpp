@@ -12,7 +12,7 @@ int MediaListModel::rowCount(const QModelIndex& parent) const {
 QVariant MediaListModel::data(const QModelIndex& idx, int role) const {
     if (!idx.isValid() || idx.row() >= m_entries.size()) return {};
     const auto& e = m_entries.at(idx.row());
-    if (role == Qt::DisplayRole || role == Qt::ToolTipRole) return e.fileName;
+    if (role == Qt::DisplayRole || role == Qt::ToolTipRole || role == FileNameRole) return e.fileName;
     if (role == Qt::UserRole) return e.filePath;
     return {};
 }

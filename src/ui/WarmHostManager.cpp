@@ -4,6 +4,7 @@
 #include "core/IrisRegistrySpec.h"
 #include "core/HostPipe.h"
 #include "core/UpdateChecker.h"
+#include "update/UpdatePackage.h"
 #include "core/WinIntegration.h"
 #include "ui/MainWindow.h"
 #include "ui/LaunchMetrics.h"
@@ -195,33 +196,11 @@ void WarmHostManager::setupTrayIcon() {
     connect(actNew, &QAction::triggered, this, [this]() {
         openTargetWindow(QString(), std::nullopt, 0, QString(), false);
     });
-    connect(actCheckUpd, &QAction::triggered, this, [this]() {
-        auto* checker = new UpdateChecker(this);
-        connect(checker, &UpdateChecker::updateAvailable, this, [this, checker](const ReleaseInfo& info, bool) {
-            checker->deleteLater();
-            QWidget* parent = (!m_activeWindows.isEmpty() && m_activeWindows.last()) ? m_activeWindows.last().data() : nullptr;
-            UpdateDialog dlg(info, parent);
-            dlg.exec();
-        });
-        connect(checker, &UpdateChecker::upToDate, this, [checker](const QString& cur, const QString&, bool) {
-            checker->deleteLater();
-            QMessageBox::information(nullptr, QStringLiteral("检查更新"),
-                                     QStringLiteral("当前 Iris 轻影已是最新版本（v%1）。").arg(cur));
-        });
-        connect(checker, &UpdateChecker::checkFailed, this, [checker](const QString& err, bool) {
-            checker->deleteLater();
-            QMessageBox::warning(nullptr, QStringLiteral("检查更新"), err);
-        });
-        checker->checkLatestRelease(QString(), false);
-    });
+    connect(actCheckUpd, &QAction::triggered, this, [this] { checkForUpdates(false); });
     connect(actSettings, &QAction::triggered, this, [this]() {
-        SettingsDialog dlg(QStringLiteral("后台待命中"), m_sharedCache.currentBytesUsed(), nullptr);
+        SettingsDialog dlg(QStringLiteral("后台待命中"), m_sharedCache, nullptr);
         connect(&dlg, &SettingsDialog::settingsApplied, this, &WarmHostManager::broadcastSettingsChanged);
-        connect(&dlg, &SettingsDialog::clearCacheRequested, this, [this]() {
-            m_sharedCache.clear();
-            m_sharedCache.clearThumbnails();
-            WinIntegration::trimWorkingSet();
-        });
+        connect(&dlg, &SettingsDialog::cacheCleared, this, &WinIntegration::trimWorkingSet);
         dlg.exec();
     });
     connect(actTrim, &QAction::triggered, this, [this]() {
@@ -333,6 +312,7 @@ MainWindow* WarmHostManager::openTargetWindow(const QString& targetPath,
         }
 
         m_activeWindows.append(win);
+        connect(win, &MainWindow::updateCheckRequested, this, [this] { checkForUpdates(false); });
         connect(win, &MainWindow::settingsAppliedByUser, this, &WarmHostManager::broadcastSettingsChanged);
         connect(win, &QObject::destroyed, this, [this, win]() {
             onVisibleWindowClosed(win);
@@ -381,13 +361,62 @@ void WarmHostManager::onVisibleWindowClosed(MainWindow* win) {
     }
 }
 
+void WarmHostManager::enableUpdateSchedule() {
+    m_scheduleEnabled = true;
+    refreshUpdateSchedule();
+}
+
+void WarmHostManager::refreshUpdateSchedule() {
+    if (!m_scheduleEnabled) return;
+    if (!AppConfig::instance().autoCheckUpdates()) {
+        if (m_updateTimer) {
+            m_updateTimer->stop();
+            m_updateTimer->deleteLater();
+            m_updateTimer = nullptr;
+        }
+        return;
+    }
+    if (m_updateTimer) return;
+    m_updateTimer = new QTimer(this);
+    connect(m_updateTimer, &QTimer::timeout, this, [this] {
+        m_updateTimer->start(60 * 60 * 1000);
+        const auto last = AppConfig::instance().lastUpdateCheckEpochSec();
+        if (last > 0 && QDateTime::currentSecsSinceEpoch() - last < 86400) return;
+        if (QApplication::activeModalWidget()) return;
+        for (const auto& w : std::as_const(m_activeWindows))
+            if (w && w->isFullScreen()) return;
+        checkForUpdates(true);
+    });
+    m_updateTimer->start(15000);
+}
+
+void WarmHostManager::checkForUpdates(bool silent) {
+    if (m_quitting || m_activeCheck) return;
+    auto* checker = new UpdateChecker(this);
+    m_activeCheck = checker;
+    connect(checker, &UpdateChecker::updateAvailable, this, [this, checker](const ReleaseInfo& info, bool quiet) {
+        checker->deleteLater();
+        const auto& cfg = AppConfig::instance();
+        if (m_quitting || (quiet && (!cfg.autoCheckUpdates() || cfg.skippedUpdateVersion() == info.version))) return;
+        // No transient parent here: a window may be closed while a download runs.
+        UpdateDialog dlg(info, nullptr);
+        dlg.exec();
+    });
+    connect(checker, &UpdateChecker::upToDate, this, [this, checker](const QString& cur, const QString&, bool quiet) {
+        checker->deleteLater();
+        if (!quiet && !m_quitting) QMessageBox::information(nullptr, QStringLiteral("检查更新"),
+            QStringLiteral("当前 Iris 轻影已是最新版本（v%1）。").arg(cur));
+    });
+    connect(checker, &UpdateChecker::checkFailed, this, [this, checker](const QString& err, bool quiet) {
+        checker->deleteLater();
+        if (!quiet && !m_quitting) QMessageBox::warning(nullptr, QStringLiteral("检查更新"), err);
+    });
+    checker->checkLatestRelease({}, silent);
+}
+
 void WarmHostManager::broadcastSettingsChanged() {
+    refreshUpdateSchedule();
     auto& cfg = AppConfig::instance();
-    // An independent portable copy must not change another installation's
-    // startup registration just because it was launched.
-    const bool wantAutoStart = cfg.keepResidentInBackground() && cfg.autoStartInBackground();
-    if (WinIntegration::isBackgroundAutoStartEnabled() != wantAutoStart)
-        WinIntegration::setBackgroundAutoStartEnabled(wantAutoStart, QCoreApplication::applicationFilePath());
     ThemeManager::instance().applyTheme(cfg.themeMode());
     m_sharedCache.setMemoryBudgetMB(cfg.cacheBudgetMB());
 
@@ -401,6 +430,29 @@ void WarmHostManager::broadcastSettingsChanged() {
     }
 
     syncResidentConfiguration();
+}
+
+void WarmHostManager::restartToUpdate(const std::shared_ptr<UpdatePackage>& package) {
+    if (!package || m_quitting) return;
+    // Get consent from every document before closing even the first window.
+    m_quitting = true;
+    const auto windows = m_activeWindows;
+    for (const auto& window : windows) {
+        if (window && !window->confirmDiscardOrSaveEdits()) {
+            m_quitting = false;
+            return;
+        }
+    }
+    QString error;
+    if (!package->launch(error)) {
+        m_quitting = false;
+        QMessageBox::warning(nullptr, QStringLiteral("更新未开始"), error);
+        return;
+    }
+    for (const auto& window : windows) {
+        if (window) window->m_updateCloseApproved = true;
+    }
+    quitCompletely();
 }
 
 void WarmHostManager::quitCompletely() {

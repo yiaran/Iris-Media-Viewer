@@ -55,6 +55,8 @@ private:
     QOpenGLShaderProgram m_program;
     QOpenGLBuffer m_vbo{QOpenGLBuffer::VertexBuffer};
     GLuint m_textureId = 0;
+    QSize m_textureSize;
+    bool m_mipsValid = false;
     int m_maxTextureSize = 4096;
     bool m_glReady = false;
     bool m_textureDirty = false;

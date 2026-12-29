@@ -5,6 +5,7 @@
 #include "core/MediaTypes.h"
 #include "core/UpdateChecker.h"
 #include "core/WinIntegration.h"
+#include "image/ImageCache.h"
 #include "ui/ThemeManager.h"
 #include "ui/UpdateDialog.h"
 
@@ -30,7 +31,7 @@
 namespace iris {
 
 SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
-                               qint64 currentCacheBytes,
+                               ImageCache& cache,
                                QWidget* parent)
     : QDialog(parent) {
     setWindowTitle(QStringLiteral("Iris 设置"));
@@ -55,7 +56,7 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     genForm->setSpacing(10);
 
     m_themeCombo = new QComboBox(genPage);
-    m_themeCombo->addItem(QStringLiteral("跟随 Windows 系统"), static_cast<int>(ThemeMode::System));
+    m_themeCombo->addItem(QStringLiteral("跟随 Windows"), static_cast<int>(ThemeMode::System));
     m_themeCombo->addItem(QStringLiteral("深色模式"), static_cast<int>(ThemeMode::Dark));
     m_themeCombo->addItem(QStringLiteral("浅色模式"), static_cast<int>(ThemeMode::Light));
     m_themeCombo->setCurrentIndex(static_cast<int>(cfg.themeMode()));
@@ -65,14 +66,14 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     m_wheelCombo->addItem(QStringLiteral("切换上下张（按住 Ctrl 缩放图片）"), static_cast<int>(WheelActionMode::Navigate));
     m_wheelCombo->setCurrentIndex(static_cast<int>(cfg.wheelActionMode()));
 
-    genForm->addRow(QStringLiteral("界面主题："), m_themeCombo);
-    genForm->addRow(QStringLiteral("鼠标滚轮行为："), m_wheelCombo);
+    genForm->addRow(QStringLiteral("界面主题"), m_themeCombo);
+    genForm->addRow(QStringLiteral("鼠标滚轮"), m_wheelCombo);
     genLay->addLayout(genForm);
 
-    m_filmstripDefaultCheck = new QCheckBox(QStringLiteral("打开媒体时默认展开底部缩略图胶片条"), genPage);
+    m_filmstripDefaultCheck = new QCheckBox(QStringLiteral("打开文件时展开底部胶片条"), genPage);
     m_filmstripDefaultCheck->setChecked(cfg.showFilmstripByDefault());
 
-    m_confirmOverwriteCheck = new QCheckBox(QStringLiteral("首次覆盖保存原图前弹窗确认（保护原图安全）"), genPage);
+    m_confirmOverwriteCheck = new QCheckBox(QStringLiteral("首次覆盖原图前询问"), genPage);
     m_confirmOverwriteCheck->setChecked(cfg.confirmBeforeOverwrite());
 
     genLay->addWidget(m_filmstripDefaultCheck);
@@ -86,19 +87,21 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     perfLay->setContentsMargins(12, 12, 12, 12);
     perfLay->setSpacing(10);
 
-    auto* warmGroup = new QGroupBox(QStringLiteral("后台极速秒开（可选）"), perfPage);
+    auto* warmGroup = new QGroupBox(QStringLiteral("后台常驻"), perfPage);
     auto* warmLay = new QVBoxLayout(warmGroup);
     warmLay->setSpacing(8);
 
     m_residentCheck = new QCheckBox(
-        QStringLiteral("关闭窗口后保留轻量后台常驻托盘（闲置自动回收内存，下次双击图片 ~30~80ms 秒开）"),
+        QStringLiteral("关闭所有窗口后在托盘待命，加快下次打开"),
         warmGroup);
     m_residentCheck->setChecked(cfg.keepResidentInBackground());
 
     m_autoStartCheck = new QCheckBox(
-        QStringLiteral("开机登录延迟 12 秒静默预热到托盘（解决开机首次打开图片慢，不拖慢开机速度）"),
+        QStringLiteral("登录 Windows 12 秒后自动启动到托盘"),
         warmGroup);
-    m_autoStartCheck->setChecked(cfg.autoStartInBackground() || WinIntegration::isBackgroundAutoStartEnabled());
+    m_initialAutoStart = WinIntegration::isBackgroundAutoStartEnabled(QCoreApplication::applicationFilePath());
+    m_autoStartCheck->setChecked(m_initialAutoStart);
+    m_autoStartCheck->setToolTip(QStringLiteral("开机仅启动一个版本。启用后使用当前目录的 Iris。"));
     m_autoStartCheck->setEnabled(cfg.keepResidentInBackground());
 
     connect(m_residentCheck, &QCheckBox::toggled, this, [this](bool on) {
@@ -109,10 +112,10 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     });
 
     auto* winModeRow = new QHBoxLayout();
-    winModeRow->addWidget(new QLabel(QStringLiteral("常驻模式下双击新文件："), warmGroup));
+    winModeRow->addWidget(new QLabel(QStringLiteral("双击新文件"), warmGroup));
     m_windowBehaviorCombo = new QComboBox(warmGroup);
-    m_windowBehaviorCombo->addItem(QStringLiteral("新开独立窗口（支持多图并排对比）"), true);
-    m_windowBehaviorCombo->addItem(QStringLiteral("复用当前已打开窗口"), false);
+    m_windowBehaviorCombo->addItem(QStringLiteral("新建窗口"), true);
+    m_windowBehaviorCombo->addItem(QStringLiteral("复用当前窗口"), false);
     m_windowBehaviorCombo->setCurrentIndex(cfg.multiWindowOnOpen() ? 0 : 1);
     winModeRow->addWidget(m_windowBehaviorCombo, 1);
 
@@ -121,24 +124,24 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     warmLay->addLayout(winModeRow);
     perfLay->addWidget(warmGroup);
 
-    auto* renderGroup = new QGroupBox(QStringLiteral("图片渲染加速引擎"), perfPage);
+    auto* renderGroup = new QGroupBox(QStringLiteral("图像渲染"), perfPage);
     auto* renderForm = new QFormLayout(renderGroup);
     renderForm->setSpacing(8);
 
     m_renderCombo = new QComboBox(renderGroup);
-    m_renderCombo->addItem(QStringLiteral("智能混合（推荐：CPU 极速秒开，进入编辑时按需激活 GPU 加速）"), static_cast<int>(RenderEngineMode::AutoGpu));
-    m_renderCombo->addItem(QStringLiteral("始终 GPU 硬件加速（OpenGL + GLSL 实时调色）"), static_cast<int>(RenderEngineMode::GpuOpenGL));
-    m_renderCombo->addItem(QStringLiteral("始终 CPU 兼容优化（QPainter + 视口局部重绘缓存）"), static_cast<int>(RenderEngineMode::CpuSoftware));
+    m_renderCombo->addItem(QStringLiteral("自动（CPU 看图，编辑时按需使用 GPU）"), static_cast<int>(RenderEngineMode::AutoGpu));
+    m_renderCombo->addItem(QStringLiteral("GPU 硬件加速（OpenGL）"), static_cast<int>(RenderEngineMode::GpuOpenGL));
+    m_renderCombo->addItem(QStringLiteral("CPU 兼容模式（QPainter）"), static_cast<int>(RenderEngineMode::CpuSoftware));
     m_renderCombo->setCurrentIndex(static_cast<int>(cfg.renderEngineMode()));
 
     auto* activeLbl = new QLabel(activeRenderBackend, renderGroup);
     activeLbl->setStyleSheet(QStringLiteral("font-weight: 600; color: #3B82F6;"));
 
-    renderForm->addRow(QStringLiteral("渲染模式："), m_renderCombo);
-    renderForm->addRow(QStringLiteral("当前生效后端："), activeLbl);
+    renderForm->addRow(QStringLiteral("渲染模式"), m_renderCombo);
+    renderForm->addRow(QStringLiteral("当前使用"), activeLbl);
     perfLay->addWidget(renderGroup);
 
-    auto* cacheGroup = new QGroupBox(QStringLiteral("内存预加载缓存与历史记录"), perfPage);
+    auto* cacheGroup = new QGroupBox(QStringLiteral("缓存与播放记录"), perfPage);
     auto* cacheLay = new QVBoxLayout(cacheGroup);
     auto* cacheForm = new QFormLayout();
 
@@ -148,21 +151,26 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     m_cacheSpin->setSuffix(QStringLiteral(" MB"));
     m_cacheSpin->setValue(cfg.cacheBudgetMB());
 
-    m_cacheUsageLabel = new QLabel(MediaTypes::formatFileSize(currentCacheBytes), cacheGroup);
-    cacheForm->addRow(QStringLiteral("LRU 预加载内存上限："), m_cacheSpin);
-    cacheForm->addRow(QStringLiteral("当前已占内存："), m_cacheUsageLabel);
+    m_cacheUsageLabel = new QLabel(MediaTypes::formatFileSize(cache.currentBytesUsed()), cacheGroup);
+    m_cacheUsageLabel->setObjectName(QStringLiteral("cacheUsage"));
+    m_cacheSpin->setToolTip(QStringLiteral("所有窗口共用。包含图像、缩略图、编辑历史和动图缓存，当前显示的原图另计。"));
+    cacheForm->addRow(QStringLiteral("共享缓存上限"), m_cacheSpin);
+    cacheForm->addRow(QStringLiteral("当前缓存用量"), m_cacheUsageLabel);
     cacheLay->addLayout(cacheForm);
 
     auto* cacheBtns = new QHBoxLayout();
-    auto* btnClearCache = new QPushButton(QStringLiteral("立即清空图像缓存"), cacheGroup);
-    auto* btnClearHistory = new QPushButton(QStringLiteral("清除音视频续播记忆"), cacheGroup);
+    auto* btnClearCache = new QPushButton(QStringLiteral("清空图像缓存"), cacheGroup);
+    auto* btnClearHistory = new QPushButton(QStringLiteral("清除播放记录"), cacheGroup);
     cacheBtns->addWidget(btnClearCache);
     cacheBtns->addWidget(btnClearHistory);
     cacheLay->addLayout(cacheBtns);
 
-    connect(btnClearCache, &QPushButton::clicked, this, [this]() {
-        emit clearCacheRequested();
-        m_cacheUsageLabel->setText(QStringLiteral("0 B"));
+    btnClearCache->setToolTip(QStringLiteral("释放可重建的图像缓存，保留当前图像和编辑历史。"));
+    connect(btnClearCache, &QPushButton::clicked, this, [this, &cache]() {
+        cache.clear();
+        cache.clearThumbnails();
+        m_cacheUsageLabel->setText(MediaTypes::formatFileSize(cache.currentBytesUsed()));
+        emit cacheCleared();
     });
     connect(btnClearHistory, &QPushButton::clicked, this, [this]() {
         AppConfig::instance().clearPlaybackHistory();
@@ -179,18 +187,18 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     winLay->setContentsMargins(12, 12, 12, 12);
     winLay->setSpacing(10);
 
-    auto* assocGroup = new QGroupBox(QStringLiteral("Windows 文件关联（用户级 HKCU，无需管理员权限）"), winPage);
+    auto* assocGroup = new QGroupBox(QStringLiteral("Windows 文件关联"), winPage);
     auto* assocLay = new QVBoxLayout(assocGroup);
     assocLay->setSpacing(8);
 
     m_assocStatusLabel = new QLabel(assocGroup);
     assocLay->addWidget(m_assocStatusLabel);
 
-    m_assocImgCheck = new QCheckBox(QStringLiteral("关联图片格式（JPG/PNG/WebP/GIF/BMP/SVG/TIFF/HEIC/AVIF 等）"), assocGroup);
+    m_assocImgCheck = new QCheckBox(QStringLiteral("图片（JPG、PNG、WebP、HEIC 等）"), assocGroup);
     m_assocImgCheck->setChecked(true);
-    m_assocVidCheck = new QCheckBox(QStringLiteral("关联视频格式（MP4/MKV/AVI/MOV/WebM 等）"), assocGroup);
+    m_assocVidCheck = new QCheckBox(QStringLiteral("视频（MP4、MKV、AVI、MOV 等）"), assocGroup);
     m_assocVidCheck->setChecked(true);
-    m_assocAudCheck = new QCheckBox(QStringLiteral("关联音频格式（MP3/FLAC/WAV/OGG/AAC/M4A 等）"), assocGroup);
+    m_assocAudCheck = new QCheckBox(QStringLiteral("音频（MP3、FLAC、WAV、AAC 等）"), assocGroup);
     m_assocAudCheck->setChecked(true);
 
     assocLay->addWidget(m_assocImgCheck);
@@ -198,17 +206,17 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     assocLay->addWidget(m_assocAudCheck);
 
     auto* assocBtns = new QHBoxLayout();
-    auto* btnReg = new QPushButton(QStringLiteral("一键注册关联"), assocGroup);
+    auto* btnReg = new QPushButton(QStringLiteral("注册关联"), assocGroup);
     btnReg->setProperty("accent", true);
     auto* btnUnreg = new QPushButton(QStringLiteral("清理关联"), assocGroup);
-    auto* btnDefaultApps = new QPushButton(QStringLiteral("打开系统默认应用设置"), assocGroup);
+    auto* btnDefaultApps = new QPushButton(QStringLiteral("系统默认应用"), assocGroup);
     assocBtns->addWidget(btnReg);
     assocBtns->addWidget(btnUnreg);
     assocBtns->addWidget(btnDefaultApps);
     assocLay->addLayout(assocBtns);
 
     auto* assocTip = new QLabel(
-        QStringLiteral("说明：关联将自动指向轻量化启动壳 Iris.exe，配合后台常驻可实现极速秒开。若要设为双击默认程序，请在点击注册后前往系统「默认应用」中选择 Iris。"),
+        QStringLiteral("注册后，可在 Windows 的「默认应用」中选择当前目录的 Iris。"),
         assocGroup);
     assocTip->setWordWrap(true);
     assocTip->setProperty("muted", true);
@@ -233,9 +241,10 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     });
     connect(btnUnreg, &QPushButton::clicked, this, [this]() {
         QString err;
-        WinIntegration::unregisterUserFileAssociations(&err);
+        const bool ok = WinIntegration::unregisterUserFileAssociations(&err);
         refreshAssocStatus();
-        QMessageBox::information(this, QStringLiteral("已清理"), QStringLiteral("已清理 Iris 写入的用户级注册表关联项。"));
+        if (ok) QMessageBox::information(this, QStringLiteral("已清理"), QStringLiteral("已清理当前目录的文件关联。"));
+        else QMessageBox::information(this, QStringLiteral("文件关联"), err);
     });
     connect(btnDefaultApps, &QPushButton::clicked, this, []() {
         WinIntegration::openWindowsDefaultAppsSettings();
@@ -243,15 +252,15 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
 
     winLay->addWidget(assocGroup);
 
-    auto* uninstGroup = new QGroupBox(QStringLiteral("一键卸载 Iris"), winPage);
+    auto* uninstGroup = new QGroupBox(QStringLiteral("卸载 Iris"), winPage);
     auto* uninstLay = new QHBoxLayout(uninstGroup);
     uninstLay->setSpacing(10);
     auto* uninstDesc = new QLabel(
-        QStringLiteral("启动独立卸载程序，可一键关闭后台常驻并清理文件关联、开机自启、配置/续播记录及程序目录。"),
+        QStringLiteral("卸载程序会关闭本目录的 Iris，可选择保留设置和播放记录。"),
         uninstGroup);
     uninstDesc->setWordWrap(true);
     uninstDesc->setProperty("muted", true);
-    auto* btnLaunchUninst = new QPushButton(QStringLiteral("启动一键卸载..."), uninstGroup);
+    auto* btnLaunchUninst = new QPushButton(QStringLiteral("卸载…"), uninstGroup);
     btnLaunchUninst->setProperty("danger", true);
     uninstLay->addWidget(uninstDesc, 1);
     uninstLay->addWidget(btnLaunchUninst);
@@ -287,12 +296,12 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     auto* infoLay = new QVBoxLayout(infoGroup);
     infoLay->setSpacing(6);
     auto* verLbl = new QLabel(
-        QStringLiteral("Iris 轻影  v%1  （C++20 + Qt 6.12 · 轻便高性能图片/视频/音频播放器）")
+        QStringLiteral("Iris 轻影   v%1")
             .arg(appinfo::currentVersion()),
         infoGroup);
     verLbl->setStyleSheet(QStringLiteral("font-weight: 600;"));
     auto* descLbl = new QLabel(
-        QStringLiteral("支持双渲染引擎自由切换、极轻后台预热秒开、内置裁剪/调色/马赛克与标注编辑，以及视频截图联动编辑。"),
+        QStringLiteral("快速浏览、编辑图片，播放视频和音频。使用 C++20 和 Qt 6 构建。"),
         infoGroup);
     descLbl->setWordWrap(true);
     descLbl->setProperty("muted", true);
@@ -308,11 +317,11 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     m_repoSlugEdit = new QLineEdit(updGroup);
     m_repoSlugEdit->setPlaceholderText(QStringLiteral("例如：username/Iris-Media-Viewer"));
     m_repoSlugEdit->setText(UpdateChecker::effectiveRepoSlug());
-    repoForm->addRow(QStringLiteral("GitHub 仓库："), m_repoSlugEdit);
+    repoForm->addRow(QStringLiteral("GitHub 仓库"), m_repoSlugEdit);
     updLay->addLayout(repoForm);
 
     m_autoUpdateCheck = new QCheckBox(
-        QStringLiteral("允许启动空闲后每 24 小时后台静默检查更新（默认关闭，仅手动点击检查）"),
+        QStringLiteral("每天自动检查一次，安装前询问"),
         updGroup);
     m_autoUpdateCheck->setChecked(cfg.autoCheckUpdates());
     updLay->addWidget(m_autoUpdateCheck);
@@ -326,8 +335,9 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
     updBtnRow->addStretch(1);
     updLay->addLayout(updBtnRow);
 
-    m_updateStatusLabel = new QLabel(QStringLiteral("点击「立即检查更新」从 GitHub Releases 获取最新版本信息。"), updGroup);
+    m_updateStatusLabel = new QLabel(QStringLiteral("官方稳定版支持覆盖更新，优先下载增量包。设置和播放记录会保留。"), updGroup);
     m_updateStatusLabel->setWordWrap(true);
+    m_updateStatusLabel->setTextFormat(Qt::PlainText);
     m_updateStatusLabel->setProperty("muted", true);
     updLay->addWidget(m_updateStatusLabel);
 
@@ -354,6 +364,7 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
         m_updateStatusLabel->setText(QStringLiteral("发现新版本 %1！").arg(info.tagName));
         UpdateDialog dlg(info, this);
         dlg.exec();
+        if (dlg.installRequested()) accept();
     });
     connect(m_updateChecker, &UpdateChecker::upToDate, this, [this](const QString& cur, const QString&, bool) {
         m_btnCheckUpdate->setEnabled(true);
@@ -388,11 +399,21 @@ SettingsDialog::SettingsDialog(const QString& activeRenderBackend,
 void SettingsDialog::refreshAssocStatus() {
     const bool reg = WinIntegration::isFileAssociationRegistered();
     m_assocStatusLabel->setText(
-        reg ? QStringLiteral("当前状态：已注册至当前用户「打开方式 / 默认应用」")
-            : QStringLiteral("当前状态：尚未注册 Windows 文件关联"));
+          reg ? QStringLiteral("当前目录的 Iris 已注册到 Windows「打开方式」")
+              : QStringLiteral("当前目录的 Iris 尚未注册文件关联"));
 }
 
 void SettingsDialog::applyAndClose() {
+    const bool autoStart = m_residentCheck->isChecked() && m_autoStartCheck->isChecked();
+    // Saving unrelated preferences in a second portable copy must leave
+    // the first installation's startup registration alone.
+    if (autoStart != m_initialAutoStart) {
+        QString error;
+        if (!WinIntegration::setBackgroundAutoStartEnabled(autoStart, QCoreApplication::applicationFilePath(), 12000, &error)) {
+            QMessageBox::warning(this, QStringLiteral("无法更改开机启动设置"), error);
+            return;
+        }
+    }
     auto& cfg = AppConfig::instance();
     cfg.setThemeMode(static_cast<ThemeMode>(m_themeCombo->currentData().toInt()));
     cfg.setWheelActionMode(static_cast<WheelActionMode>(m_wheelCombo->currentData().toInt()));
@@ -400,7 +421,7 @@ void SettingsDialog::applyAndClose() {
     cfg.setConfirmBeforeOverwrite(m_confirmOverwriteCheck->isChecked());
     cfg.setRenderEngineMode(static_cast<RenderEngineMode>(m_renderCombo->currentData().toInt()));
     cfg.setKeepResidentInBackground(m_residentCheck->isChecked());
-    cfg.setAutoStartInBackground(m_residentCheck->isChecked() && m_autoStartCheck->isChecked());
+    cfg.setAutoStartInBackground(autoStart);
     cfg.setMultiWindowOnOpen(m_windowBehaviorCombo->currentData().toBool());
     cfg.setAutoCheckUpdates(m_autoUpdateCheck->isChecked());
     cfg.setUpdateRepoSlug(m_repoSlugEdit->text().trimmed());

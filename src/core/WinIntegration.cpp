@@ -4,9 +4,11 @@
 #include "core/IrisRegistrySpec.h"
 #include "core/MediaTypes.h"
 
+#include <QCoreApplication>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
+#include <QProcess>
 #include <QUrl>
 #include <QWidget>
 
@@ -22,6 +24,14 @@ namespace {
 #ifdef Q_OS_WIN
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeLegacy = 19;
+
+QString userRegString(const QString& key, const wchar_t* value = nullptr) {
+    wchar_t data[32768]{};
+    DWORD bytes = sizeof(data);
+    const auto rc = RegGetValueW(HKEY_CURRENT_USER, key.toStdWString().c_str(), value,
+                                 RRF_RT_REG_SZ, nullptr, data, &bytes);
+    return rc == ERROR_SUCCESS ? QString::fromWCharArray(data) : QString{};
+}
 
 bool writeRegString(HKEY root, const QString& subKey, const QString& valueName, const QString& data) {
     HKEY hKey = nullptr;
@@ -200,22 +210,25 @@ bool WinIntegration::registerUserFileAssociations(const QString& exePath,
 
 bool WinIntegration::unregisterUserFileAssociations(QString* errorOut) {
 #ifdef Q_OS_WIN
-    const QStringList allExts = MediaTypes::allSupportedExtensions();
-    for (const QString& ext : allExts) {
-        const QString key = QStringLiteral("Software\\Classes\\.") + ext + QStringLiteral("\\OpenWithProgids");
-        deleteRegValueQuiet(HKEY_CURRENT_USER, key, QStringLiteral("Iris.Image"));
-        deleteRegValueQuiet(HKEY_CURRENT_USER, key, QStringLiteral("Iris.Video"));
-        deleteRegValueQuiet(HKEY_CURRENT_USER, key, QStringLiteral("Iris.Audio"));
+    if (!isFileAssociationRegistered()) {
+        if (errorOut) *errorOut = QStringLiteral("没有找到指向当前目录的文件关联。");
+        return false;
     }
-
-    deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Classes\\Iris.Image"));
-    deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Classes\\Iris.Video"));
-    deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Classes\\Iris.Audio"));
+    const auto launcher = resolveLauncherExePath(QCoreApplication::applicationFilePath());
+    const auto allExts = MediaTypes::allSupportedExtensions();
+    for (auto* id : {regspec::kProgIdImage, regspec::kProgIdVideo, regspec::kProgIdAudio}) {
+        const auto progId = QString::fromWCharArray(id);
+        const auto root = QStringLiteral("Software\\Classes\\") + progId;
+        if (!commandTargets(userRegString(root + QStringLiteral("\\shell\\open\\command")), launcher)) continue;
+        for (const QString& ext : allExts) {
+            const auto key = QStringLiteral("Software\\Classes\\.") + ext + QStringLiteral("\\OpenWithProgids");
+            deleteRegValueQuiet(HKEY_CURRENT_USER, key, progId);
+        }
+        deleteRegTreeQuiet(HKEY_CURRENT_USER, root);
+    }
     deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Classes\\Applications\\Iris.exe"));
-    deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Iris"));
-    deleteRegTreeQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Iris"));
+    deleteRegTreeQuiet(HKEY_CURRENT_USER, QString::fromWCharArray(regspec::kCapabilitiesPath));
     deleteRegValueQuiet(HKEY_CURRENT_USER, QStringLiteral("Software\\RegisteredApplications"), QStringLiteral("Iris"));
-
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     Q_UNUSED(errorOut);
     return true;
@@ -229,18 +242,8 @@ bool WinIntegration::unregisterUserFileAssociations(QString* errorOut) {
 
 bool WinIntegration::isFileAssociationRegistered() {
 #ifdef Q_OS_WIN
-    HKEY hKey = nullptr;
-    const LONG rc = RegOpenKeyExW(
-        HKEY_CURRENT_USER,
-        L"Software\\Iris\\Capabilities",
-        0,
-        KEY_READ,
-        &hKey);
-    if (rc == ERROR_SUCCESS) {
-        RegCloseKey(hKey);
-        return true;
-    }
-    return false;
+    const auto command = userRegString(QStringLiteral("Software\\Classes\\Applications\\Iris.exe\\shell\\open\\command"));
+    return commandTargets(command, resolveLauncherExePath(QCoreApplication::applicationFilePath()));
 #else
     return false;
 #endif
@@ -262,7 +265,13 @@ bool WinIntegration::setBackgroundAutoStartEnabled(bool enable,
     const QString runKey = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
     const QString valName = QString::fromWCharArray(regspec::kAutoStartValueName);
     if (!enable) {
-        deleteRegValueQuiet(HKEY_CURRENT_USER, runKey, valName);
+        if (!isBackgroundAutoStartEnabled(hostExePath)) return true;
+        const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey.toStdWString().c_str(),
+                                                regspec::kAutoStartValueName);
+        if (result != ERROR_SUCCESS && result != ERROR_FILE_NOT_FOUND) {
+            if (errorOut) *errorOut = QStringLiteral("无法移除当前程序的开机自启项。");
+            return false;
+        }
         return true;
     }
 
@@ -290,20 +299,33 @@ bool WinIntegration::setBackgroundAutoStartEnabled(bool enable,
 #endif
 }
 
-bool WinIntegration::isBackgroundAutoStartEnabled() {
+bool WinIntegration::commandTargets(const QString& command, const QString& exePath) {
+    const auto args = QProcess::splitCommand(command);
+    if (args.isEmpty() || exePath.isEmpty() || !QDir::isAbsolutePath(args.first())) return false;
+    const auto executable = QDir::cleanPath(QDir::fromNativeSeparators(args.first()));
+    const auto target = QDir::cleanPath(QDir::fromNativeSeparators(exePath));
+    return executable.compare(target, Qt::CaseInsensitive) == 0;
+}
+
+bool WinIntegration::isBackgroundAutoStartEnabled(const QString& hostExePath) {
 #ifdef Q_OS_WIN
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-                      0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD type = 0;
-    const LONG rc = RegQueryValueExW(hKey, regspec::kAutoStartValueName, nullptr, &type, nullptr, nullptr);
-    RegCloseKey(hKey);
-    return rc == ERROR_SUCCESS;
+    const auto command = userRegString(QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+                                       regspec::kAutoStartValueName);
+    return commandTargets(command, resolveHostExePath(hostExePath));
 #else
+    Q_UNUSED(hostExePath);
     return false;
+#endif
+}
+
+void WinIntegration::refreshRegisteredVersion() {
+#ifdef Q_OS_WIN
+    const auto key = QStringLiteral("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Iris");
+    const auto dir = QCoreApplication::applicationDirPath();
+    if (commandTargets(userRegString(key, L"UninstallString"), dir + QStringLiteral("/Uninstall.exe")) &&
+        QDir::fromNativeSeparators(userRegString(key, L"InstallLocation")).compare(dir, Qt::CaseInsensitive) == 0) {
+        writeRegString(HKEY_CURRENT_USER, key, QStringLiteral("DisplayVersion"), appinfo::currentVersion());
+    }
 #endif
 }
 

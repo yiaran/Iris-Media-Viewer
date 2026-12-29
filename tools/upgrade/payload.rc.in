@@ -1,0 +1,30 @@
+#include <windows.h>
+// Recompile the resource whenever the verified release manifest changes.
+// @MANIFEST_DIGEST@
+1 ICON "@ROOT@/resources/iris.ico"
+101 RCDATA "@PACKAGE@/Iris.exe"
+102 RCDATA "@PACKAGE@/IrisHost.exe"
+103 RCDATA "@PACKAGE@/Uninstall.exe"
+104 RCDATA "@PACKAGE@/iris-payload.sha256"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,2,0,0
+ PRODUCTVERSION 1,2,0,0
+ FILEOS VOS__WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "Iris - Upgrade v1.1.0 to v1.2.0"
+            VALUE "FileVersion", "1.2.0.0"
+            VALUE "ProductName", "Iris"
+            VALUE "ProductVersion", "1.2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

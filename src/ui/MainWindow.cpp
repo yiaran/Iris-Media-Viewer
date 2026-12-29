@@ -34,6 +34,8 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPointer>
+#include <QPainter>
+#include <QSplitter>
 #include <QPushButton>
 #include <QRandomGenerator>
 #include <QSignalBlocker>
@@ -52,6 +54,21 @@
 #include <utility>
 
 namespace iris {
+
+namespace {
+// The full name remains available to the tooltip and accessibility API.
+class FileLabel final : public QLabel {
+public:
+    using QLabel::QLabel;
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        const QRect area = contentsRect();
+        painter.setPen(palette().windowText().color());
+        painter.drawText(area, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextSingleLine,
+                         fontMetrics().elidedText(text(), Qt::ElideMiddle, area.width()));
+    }
+};
+} // namespace
 
 MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
                        const QString& pendingPath,
@@ -79,6 +96,7 @@ MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
     const auto& cfg = AppConfig::instance();
     m_imageCache->setMemoryBudgetMB(cfg.cacheBudgetMB());
 
+    m_editDoc.setSharedCache(m_imageCache);
     setupToolBar();
     setupCentralArea();
     setupStatusBar();
@@ -86,7 +104,7 @@ MainWindow::MainWindow(std::optional<RenderEngineMode> sessionRenderOverride,
 
     m_imageViewport->setDarkTheme(ThemeManager::instance().isDarkActive());
     m_imageViewport->setWheelActionMode(cfg.wheelActionMode());
-    m_statusBackend->setText(m_imageViewport->activeBackendName());
+    m_statusBackend = m_imageViewport->activeBackendName();
     updateToolbarState();
 }
 
@@ -105,39 +123,53 @@ void MainWindow::setupToolBar() {
     m_topBar->setMovable(false);
     m_topBar->setFloatable(false);
 
-    auto addBarAction = [this](const QString& text) -> QAction* {
-        QAction* act = m_topBar->addAction(text);
-        if (QWidget* w = m_topBar->widgetForAction(act)) {
-            w->setFocusPolicy(Qt::NoFocus);
-        }
-        return act;
+    // Optional toolbar buttons and the compact menu share each command and shortcut.
+    auto addBarAction = [this](const QString& title, int minWidth = 0) {
+        auto* command = new QAction(title, m_topBar);
+        auto* button = new QToolButton(m_topBar);
+        button->setFocusPolicy(Qt::TabFocus);
+        button->setDefaultAction(command);
+        button->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        auto* slot = m_topBar->addWidget(button);
+        m_quickCommands.append({command, slot, minWidth});
+        return command;
     };
 
     auto* actOpen = addBarAction(QStringLiteral("打开"));
     actOpen->setShortcut(QKeySequence::Open);
+    addAction(actOpen);
     connect(actOpen, &QAction::triggered, this, &MainWindow::actionOpenFileDialog);
 
-    m_topBar->addSeparator();
+    m_actReturnVideo = addBarAction(QStringLiteral("返回视频"));
+    m_actReturnVideo->setToolTip(QStringLiteral("回到截图时的播放位置"));
+    connect(m_actReturnVideo, &QAction::triggered, this, [this] {
+        if (!m_returnVideoPath.isEmpty()) openFile(m_returnVideoPath, true, -1, m_returnVideoPosition);
+    });
+    m_navigationDivider = m_topBar->addSeparator();
 
-    m_actPrev = addBarAction(QStringLiteral("上一个"));
-    m_actNext = addBarAction(QStringLiteral("下一个"));
+    m_actPrev = addBarAction(QStringLiteral("上一张"), 360);
+    m_actNext = addBarAction(QStringLiteral("下一张"), 360);
     connect(m_actPrev, &QAction::triggered, this, [this]() { navigateBy(-1); });
     connect(m_actNext, &QAction::triggered, this, [this]() { navigateBy(1); });
 
-    m_topBar->addSeparator();
+    m_zoomDivider = m_topBar->addSeparator();
 
-    m_actZoomOut = addBarAction(QStringLiteral("缩小"));
-    m_actZoomFit = addBarAction(QStringLiteral("适配"));
-    m_actZoom100 = addBarAction(QStringLiteral("1:1"));
-    m_actZoomIn = addBarAction(QStringLiteral("放大"));
+    m_actZoomOut = addBarAction(QStringLiteral("缩小"), 650);
+    m_actZoomFit = addBarAction(QStringLiteral("适配"), 470);
+    m_actZoom100 = addBarAction(QStringLiteral("1:1"), 560);
+    m_actZoomIn = addBarAction(QStringLiteral("放大"), 650);
 
+    m_actZoomOut->setToolTip(QStringLiteral("缩小 (−)"));
+    m_actZoomIn->setToolTip(QStringLiteral("放大 (+)"));
+    m_actZoomFit->setToolTip(QStringLiteral("适应窗口 (0)"));
+    m_actZoom100->setToolTip(QStringLiteral("原始像素 (1)"));
     connect(m_actZoomOut, &QAction::triggered, this, [this]() { m_imageViewport->zoomOut(); });
     connect(m_actZoomFit, &QAction::triggered, this, [this]() {
         m_suppressZoomHud = true;
         m_imageViewport->fitToWindow();
         m_suppressZoomHud = false;
         showHud(QStringLiteral("适应窗口 (%1%)")
-                    .arg(static_cast<int>(std::lround(m_imageViewport->currentZoom() * 100.0))));
+                    .arg(static_cast<int>(std::lround(m_imageViewport->displayZoom() * 100.0))));
     });
     connect(m_actZoom100, &QAction::triggered, this, [this]() {
         m_suppressZoomHud = true;
@@ -147,9 +179,7 @@ void MainWindow::setupToolBar() {
     });
     connect(m_actZoomIn, &QAction::triggered, this, [this]() { m_imageViewport->zoomIn(); });
 
-    m_topBar->addSeparator();
-
-    m_actMagnifier = addBarAction(QStringLiteral("放大镜取色"));
+    m_actMagnifier = addBarAction(QStringLiteral("放大镜取色"), 1100);
     m_actMagnifier->setCheckable(true);
     m_actMagnifier->setToolTip(QStringLiteral("开启像素级放大镜与 RGB/HEX 取色器 (P)"));
     connect(m_actMagnifier, &QAction::toggled, this, [this](bool on) {
@@ -169,17 +199,18 @@ void MainWindow::setupToolBar() {
         setSideDrawer(checked ? SideDrawerMode::Editor : SideDrawerMode::Hidden);
     });
 
-    m_btnFileOps = new QPushButton(QStringLiteral("文件操作 ▾"), m_topBar);
-    m_btnFileOps->setFocusPolicy(Qt::NoFocus);
-    auto* fileMenu = new QMenu(m_btnFileOps);
-    m_actFileCopy = fileMenu->addAction(QStringLiteral("复制图像到剪贴板 (Ctrl+C)"));
-    m_actFileSaveAs = fileMenu->addAction(QStringLiteral("另存副本 / 转换格式... (Ctrl+Shift+S)"));
-    fileMenu->addSeparator();
-    m_actFileRename = fileMenu->addAction(QStringLiteral("重命名 (F2)"));
-    m_actFileReveal = fileMenu->addAction(QStringLiteral("在资源管理器中定位"));
-    m_actFileTrash = fileMenu->addAction(QStringLiteral("移至回收站 (Delete)"));
-    m_btnFileOps->setMenu(fileMenu);
-    m_topBar->addWidget(m_btnFileOps);
+    auto* more = m_moreButton = new QToolButton(m_topBar);
+    more->setText(QStringLiteral("更多"));
+    more->setToolTip(QStringLiteral("文件操作、显示与设置"));
+    more->setFocusPolicy(Qt::TabFocus);
+    more->setPopupMode(QToolButton::InstantPopup);
+    auto* actions = new QMenu(more);
+    more->setMenu(actions);
+    m_actFileCopy = new QAction(QStringLiteral("复制图像\tCtrl+C"), this);
+    m_actFileSaveAs = new QAction(QStringLiteral("另存副本…\tCtrl+Shift+S"), this);
+    m_actFileRename = new QAction(QStringLiteral("重命名…\tF2"), this);
+    m_actFileReveal = new QAction(QStringLiteral("在资源管理器中定位"), this);
+    m_actFileTrash = new QAction(QStringLiteral("移至回收站\tDelete"), this);
 
     connect(m_actFileCopy, &QAction::triggered, this, &MainWindow::actionCopyCurrentImage);
     connect(m_actFileSaveAs, &QAction::triggered, this, [this]() { actionSaveCopyAs(); });
@@ -192,10 +223,11 @@ void MainWindow::setupToolBar() {
     connect(m_actFileTrash, &QAction::triggered, this, &MainWindow::actionDeleteCurrentFile);
 
     auto* spacer = new QWidget(m_topBar);
+    spacer->setStyleSheet(QStringLiteral("background: transparent;"));
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     m_topBar->addWidget(spacer);
 
-    m_actFilmstrip = addBarAction(QStringLiteral("胶片条"));
+    m_actFilmstrip = addBarAction(QStringLiteral("胶片条"), 850);
     m_actFilmstrip->setCheckable(true);
     m_actFilmstrip->setToolTip(QStringLiteral("展开/折叠底部缩略图胶片条 (B)"));
     connect(m_actFilmstrip, &QAction::toggled, this, [this](bool on) {
@@ -208,25 +240,105 @@ void MainWindow::setupToolBar() {
         }
     });
 
-    m_actPlaylist = addBarAction(QStringLiteral("列表"));
+    m_actPlaylist = addBarAction(QStringLiteral("列表"), 500);
     m_actPlaylist->setCheckable(true);
     m_actPlaylist->setToolTip(QStringLiteral("同目录播放列表 (L)"));
     connect(m_actPlaylist, &QAction::triggered, this, [this](bool checked) {
         setSideDrawer(checked ? SideDrawerMode::Playlist : SideDrawerMode::Hidden);
     });
 
-    m_actMetadata = addBarAction(QStringLiteral("属性"));
+    m_actMetadata = addBarAction(QStringLiteral("属性"), 940);
     m_actMetadata->setCheckable(true);
     m_actMetadata->setToolTip(QStringLiteral("查看 EXIF 与媒体元数据 (I)"));
     connect(m_actMetadata, &QAction::triggered, this, [this](bool checked) {
         setSideDrawer(checked ? SideDrawerMode::Metadata : SideDrawerMode::Hidden);
     });
 
-    auto* actSettings = addBarAction(QStringLiteral("设置"));
-    connect(actSettings, &QAction::triggered, this, &MainWindow::actionOpenSettings);
-
-    m_actFullscreen = addBarAction(QStringLiteral("全屏"));
+    m_actSettings = new QAction(QStringLiteral("设置…\tCtrl+,"), this);
+    connect(m_actSettings, &QAction::triggered, this, &MainWindow::actionOpenSettings);
+    m_actFullscreen = addBarAction(QStringLiteral("全屏"), 730);
+    m_actFullscreen->setToolTip(QStringLiteral("切换全屏 (F11)"));
     connect(m_actFullscreen, &QAction::triggered, this, &MainWindow::toggleFullscreenMode);
+    m_topBar->addWidget(more);
+
+    connect(actions, &QMenu::aboutToShow, this, [this, actions] {
+        actions->clear();
+        for (const auto& slot : std::as_const(m_quickCommands)) {
+            if (slot.command->isVisible() && !slot.button->isVisible()) actions->addAction(slot.command);
+        }
+        if (!actions->isEmpty()) actions->addSeparator();
+        if (MediaTypes::isImageKind(m_currentKind)) {
+            auto* lock = actions->addAction(QStringLiteral("切图时保持缩放与位置\tV"), this,
+                                            &MainWindow::toggleViewLock);
+            lock->setCheckable(true);
+            lock->setChecked(m_keepImageView);
+            actions->addSeparator();
+            actions->addAction(m_actFileCopy);
+            actions->addAction(m_actFileSaveAs);
+            actions->addSeparator();
+        }
+        if (!m_currentFilePath.isEmpty()) {
+            actions->addAction(m_actFileReveal);
+            actions->addAction(m_actFileRename);
+            actions->addAction(m_actFileTrash);
+            actions->addSeparator();
+        }
+        actions->addAction(QStringLiteral("检查更新…"), this, [this] {
+            statusBar()->showMessage(QStringLiteral("正在检查更新…"), 3000);
+            emit updateCheckRequested();
+        });
+        actions->addAction(m_actSettings);
+    });
+}
+
+void MainWindow::layoutCommands(bool force) {
+    const bool image = MediaTypes::isImageKind(m_currentKind);
+    const bool playback = MediaTypes::isMediaPlaybackKind(m_currentKind);
+    const bool hasContent = image || playback || m_files.rowCount() > 0;
+    const bool nav = !playback && hasContent && !m_isVideoSnapshotDraft;
+    // A normal page turn only changes the file and selection, not button geometry.
+    const int mode = int(image) | (int(playback) << 1) | (int(hasContent) << 2) |
+                     (int(nav) << 3) | (int(!m_returnVideoPath.isEmpty()) << 4);
+    if (!force && mode == m_layoutMode) return;
+    m_layoutMode = mode;
+    m_actReturnVideo->setVisible(!m_returnVideoPath.isEmpty());
+    int available = width() - (m_returnVideoPath.isEmpty() ? 0 : 90);
+    m_actPrev->setVisible(nav);
+    m_actNext->setVisible(nav);
+    for (auto* act : {m_actZoomIn, m_actZoomOut, m_actZoom100, m_actZoomFit, m_actEdit, m_actMagnifier})
+        act->setVisible(image);
+    m_actFilmstrip->setVisible(hasContent);
+    m_actPlaylist->setVisible(hasContent);
+    m_actMetadata->setVisible(image || playback);
+    m_actFullscreen->setVisible(!playback && hasContent);
+    // Account for the actual font and style. Drop a whole priority group at
+    // once, so paired commands never end up split across two menus.
+    const auto threshold = [playback](const QuickCommand& slot) {
+        return playback ? std::min(slot.minWidth, 480) : slot.minWidth;
+    };
+    while (available > 0) {
+        int needed = m_moreButton->sizeHint().width() + 36 + (nav ? 28 : 0);
+        int lowestPriority = 0;
+        for (const auto& slot : std::as_const(m_quickCommands)) {
+            if (!slot.command->isVisible() || available < threshold(slot)) continue;
+            if (auto* w = m_topBar->widgetForAction(slot.button)) needed += w->sizeHint().width() + 4;
+            lowestPriority = std::max(lowestPriority, threshold(slot));
+        }
+        if (needed <= width() || !lowestPriority) break;
+        available = lowestPriority - 1;
+    }
+    m_navigationDivider->setVisible(nav && available >= 360);
+    m_zoomDivider->setVisible(image && nav && available >= 470);
+    for (const auto& slot : std::as_const(m_quickCommands))
+        slot.button->setVisible(slot.command->isVisible() && available >= threshold(slot));
+    m_statusPixel->setVisible(image && width() >= 890);
+    m_statusZoom->setVisible(image);
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    if (m_statusZoom) layoutCommands(true);
+    if (m_filmstrip) m_filmstrip->setCompact(height() < 560);
 }
 
 void MainWindow::setupCentralArea() {
@@ -235,11 +347,12 @@ void MainWindow::setupCentralArea() {
     m_outerVLayout->setContentsMargins(0, 0, 0, 0);
     m_outerVLayout->setSpacing(0);
 
-    auto* middleH = new QHBoxLayout();
-    middleH->setContentsMargins(0, 0, 0, 0);
-    middleH->setSpacing(0);
-
-    m_mainStack = new QStackedWidget(central);
+    m_splitter = new QSplitter(Qt::Horizontal, central);
+    m_splitter->setHandleWidth(5);
+    m_splitter->setChildrenCollapsible(false);
+    m_mainStack = new QStackedWidget(m_splitter);
+    m_mainStack->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    m_mainStack->setMinimumSize(180, 96);
 
     // Image viewer stage (always ready for instant photo display; AnimControlBar created lazily)
     m_imageStage = new QWidget(m_mainStack);
@@ -250,20 +363,25 @@ void MainWindow::setupCentralArea() {
     m_imageViewport = new ImageViewportWidget(
         m_sessionRenderOverride.value_or(AppConfig::instance().renderEngineMode()),
         m_imageStage);
+    m_imageViewport->setSharedCache(m_imageCache);
     m_imageStageLayout->addWidget(m_imageViewport, 1);
 
     m_mainStack->addWidget(m_imageStage);
 
     m_mainStack->setCurrentWidget(m_imageStage);
 
-    middleH->addWidget(m_mainStack, 1);
-
-    // Right collapsible drawer shell (individual panels created lazily on first open!)
-    m_sideDrawer = new QStackedWidget(central);
-    m_sideDrawer->setVisible(false);
-    middleH->addWidget(m_sideDrawer, 0);
-
-    m_outerVLayout->addLayout(middleH, 1);
+    m_splitter->addWidget(m_mainStack);
+    m_sideDrawer = new QStackedWidget(m_splitter);
+    m_sideDrawer->setMinimumWidth(300);
+    m_sideDrawer->setMaximumWidth(480);
+    m_splitter->addWidget(m_sideDrawer);
+    m_splitter->setStretchFactor(0, 1);
+    m_splitter->setStretchFactor(1, 0);
+    m_sideDrawer->hide();
+    connect(m_splitter, &QSplitter::splitterMoved, this, [this] {
+        if (!m_sideDrawer->isHidden()) m_drawerWidth = m_sideDrawer->width();
+    });
+    m_outerVLayout->addWidget(m_splitter, 1);
     setCentralWidget(central);
 }
 
@@ -272,6 +390,7 @@ AnimControlBar* MainWindow::ensureAnimBarCreated() {
         return m_animBar;
     }
     m_animBar = new AnimControlBar(m_imageStage);
+    m_animBar->setSharedCache(m_imageCache);
     auto* animWrap = new QHBoxLayout();
     animWrap->setContentsMargins(0, 4, 0, 6);
     animWrap->addStretch(1);
@@ -331,10 +450,10 @@ QWidget* MainWindow::ensureWelcomePageCreated() {
     btnRow->setSpacing(10);
     auto* btnOpenWelcome = new QPushButton(QStringLiteral("打开媒体文件 (Ctrl+O)"), m_welcomePage);
     btnOpenWelcome->setProperty("accent", true);
-    btnOpenWelcome->setFocusPolicy(Qt::NoFocus);
+    btnOpenWelcome->setFocusPolicy(Qt::TabFocus);
     btnOpenWelcome->setMinimumSize(170, 36);
     auto* btnOpenDir = new QPushButton(QStringLiteral("打开文件夹"), m_welcomePage);
-    btnOpenDir->setFocusPolicy(Qt::NoFocus);
+    btnOpenDir->setFocusPolicy(Qt::TabFocus);
     btnOpenDir->setMinimumSize(120, 36);
     btnRow->addWidget(btnOpenWelcome);
     btnRow->addWidget(btnOpenDir);
@@ -352,6 +471,7 @@ QWidget* MainWindow::ensureWelcomePageCreated() {
         QStringLiteral("快捷键：←/→ 切换  |  滚轮缩放  |  E 图片编辑  |  P 放大镜取色  |  B 胶片条  |  L 列表  |  I 属性  |  F11 全屏"),
         m_welcomePage);
     keysHint->setProperty("muted", true);
+    keysHint->setWordWrap(true);
     keysHint->setStyleSheet(QStringLiteral("font-size: 12px;"));
     keysHint->setAlignment(Qt::AlignCenter);
 
@@ -412,6 +532,10 @@ EditToolbar* MainWindow::ensureEditToolbarCreated() {
     connect(m_editToolbar, &EditToolbar::resizeRequested, this, [this](const QSize& sz) {
         freezeAnimatedFrameForEdit();
         m_editDoc.applyResize(sz);
+        if (m_editDoc.baseImage().size() != sz) {
+            showHud(QStringLiteral("无法调整到此尺寸，请减小目标宽高"), 1800);
+            return;
+        }
         showHud(QStringLiteral("已缩放至 %1 × %2").arg(sz.width()).arg(sz.height()));
     });
     connect(m_editToolbar, &EditToolbar::liveColorChanged, this, [this](const ColorAdjustments& adj) {
@@ -422,8 +546,9 @@ EditToolbar* MainWindow::ensureEditToolbarCreated() {
     });
     connect(m_editToolbar, &EditToolbar::commitLiveColorRequested, this, [this]() {
         if (!m_editDoc.liveColor().isIdentity()) {
-            m_editDoc.commitLiveColor();
-            showHud(QStringLiteral("调色已应用到历史栈"));
+            m_editDoc.commitLiveColor(currentImageForExport());
+            showHud(m_editDoc.liveColor().isIdentity() ? QStringLiteral("已应用调色")
+                                                       : QStringLiteral("内存不足，未应用调色"));
         }
     });
     connect(m_editToolbar, &EditToolbar::resetLiveColorRequested, &m_editDoc, &EditDocument::resetLiveColor);
@@ -450,6 +575,11 @@ PlaylistPanel* MainWindow::ensurePlaylistPanelCreated() {
             openFile(path, false);
         }
     });
+    connect(m_playlistPanel, &PlaylistPanel::filterChanged, this, [this] {
+        if (m_filmstrip) m_filmstrip->setFilter(&m_playlistPanel->filter());
+        updateWindowTitleAndStatus();
+    });
+    if (m_filmstrip) m_filmstrip->setFilter(&m_playlistPanel->filter());
     m_playlistPanel->setActiveIndex(m_currentIndex);
     return m_playlistPanel;
 }
@@ -469,6 +599,8 @@ FilmstripWidget* MainWindow::ensureFilmstripCreated() {
     }
     m_filmstrip = new FilmstripWidget(m_imageCache, &m_files, centralWidget());
     m_filmstrip->setVisible(false);
+    m_filmstrip->setCompact(height() < 560);
+    if (m_playlistPanel) m_filmstrip->setFilter(&m_playlistPanel->filter());
     m_outerVLayout->addWidget(m_filmstrip, 0);
     connect(m_filmstrip, &FilmstripWidget::entryActivated, this, [this](int index) {
         if (index >= 0 && index < m_files.entries().size()) {
@@ -487,28 +619,34 @@ void MainWindow::setupStatusBar() {
     auto* sb = statusBar();
     sb->setSizeGripEnabled(false);
 
-    m_statusFile = new QLabel(QStringLiteral("就绪"), sb);
-    m_statusPerf = new QLabel(sb);
+    m_statusFile = new FileLabel(QStringLiteral("就绪"), sb);
+    m_statusFile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_statusFile->setTextFormat(Qt::PlainText);
+    m_statusFile->setIndent(0);
+    m_statusInfo = new QLabel(sb);
+    m_statusInfo->setProperty("muted", true);
     m_statusZoom = new QLabel(sb);
     m_statusPixel = new QLabel(sb);
-    m_statusBackend = new QLabel(m_imageViewport->activeBackendName(), sb);
+    m_statusPixel->setProperty("muted", true);
 
-    m_statusZoom->setMinimumWidth(68);
+    m_statusZoom->setFixedWidth(68);
     m_statusZoom->setAlignment(Qt::AlignCenter);
     QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     monoFont.setPointSize(9);
     m_statusPixel->setFont(monoFont);
+    m_statusPixel->setFixedWidth(310);
+    m_statusPixel->setAlignment(Qt::AlignCenter);
 
     sb->addWidget(m_statusFile, 1);
     sb->addPermanentWidget(m_statusPixel);
-    sb->addPermanentWidget(m_statusPerf);
+    sb->addPermanentWidget(m_statusInfo);
     sb->addPermanentWidget(m_statusZoom);
-    sb->addPermanentWidget(m_statusBackend);
 }
 
 void MainWindow::setupConnections() {
     connect(&ThemeManager::instance(), &ThemeManager::themeChanged, this, [this](bool isDark) {
         m_imageViewport->setDarkTheme(isDark);
+        layoutCommands(true);
         if (m_hud) {
             m_hud->setDarkTheme(isDark);
         }
@@ -576,11 +714,12 @@ void MainWindow::setupConnections() {
     });
     connect(m_imageViewport, &ImageViewportWidget::doubleClicked, this, &MainWindow::toggleFullscreenMode);
     connect(m_imageViewport, &ImageViewportWidget::renderBackendChanged, this, [this](const QString& name, bool) {
-        m_statusBackend->setText(name);
+        m_statusBackend = name;
+        updateWindowTitleAndStatus();
     });
     connect(m_imageViewport, &ImageViewportWidget::hoverPixelChanged, this,
             [this](const QPoint& pt, const QColor& col, bool valid) {
-                if (!valid) {
+                if (!valid || m_statusPixel->isHidden()) {
                     m_statusPixel->clear();
                     return;
                 }
@@ -616,6 +755,7 @@ void MainWindow::setupConnections() {
         m_editDoc.applyAnnotation(item);
     });
 
+    connect(&m_editDoc, &EditDocument::historyChanged, this, &MainWindow::syncEditor);
     connect(&m_editDoc, &EditDocument::baseImageChanged, this, [this](const QImage& img) {
         if (!img.isNull()) {
             // Preserve exact zoom & pan for same-size edits (annotation, flip, color undo/redo),
@@ -726,14 +866,14 @@ void MainWindow::updateToolbarState() {
     if (m_actFileRename) m_actFileRename->setEnabled(hasRealFile);
     if (m_actFileReveal) m_actFileReveal->setEnabled(hasRealFile);
     if (m_actFileTrash) m_actFileTrash->setEnabled(hasRealFile);
-    if (m_btnFileOps) m_btnFileOps->setEnabled(hasImage || hasVideo || hasRealFile);
+    layoutCommands();
 }
 
-MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
+MediaPlayerView* MainWindow::ensureMediaPlayerCreated(IMediaBackend* backend) {
     if (m_mediaView) {
         return m_mediaView;
     }
-    m_mediaView = new MediaPlayerView(m_mainStack);
+    m_mediaView = new MediaPlayerView(m_mainStack, backend);
     m_mainStack->addWidget(m_mediaView);
 
     connect(m_mediaView, &MediaPlayerView::playbackReady, this, [this] {
@@ -766,15 +906,19 @@ MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
     connect(m_mediaView, &MediaPlayerView::screenshotSaveRequested, this,
             [this](const QImage& frame, const QString& stem) {
                 if (actionSaveCopyAs(frame, stem)) {
-                    showHud(QStringLiteral("视频截图已保存并复制"), 1100);
-                    statusBar()->showMessage(QStringLiteral("视频截图已保存并复制到剪贴板"), 3000);
+                    showHud(QStringLiteral("视频截图已保存"), 1100);
+                    statusBar()->showMessage(QStringLiteral("视频截图已保存"), 3000);
                 }
             });
     connect(m_mediaView, &MediaPlayerView::screenshotToEditorRequested, this,
             [this](const QImage& frame, const QString& stem) {
                 if (frame.isNull() || m_currentKind != MediaKind::Video) return;
+                const auto originPath = m_currentFilePath;
+                const auto position = m_mediaView->positionMs();
                 cancelPendingRequests();
                 resetDocument(false);
+                m_returnVideoPath = originPath;
+                m_returnVideoPosition = position;
                 m_isVideoSnapshotDraft = true;
                 m_snapshotSuggestedStem = stem;
                 m_snapshotOriginDir = m_currentDir;
@@ -796,7 +940,7 @@ MediaPlayerView* MainWindow::ensureMediaPlayerCreated() {
                 updateToolbarState();
                 updateWindowTitleAndStatus();
                 showHud(QStringLiteral("已截取视频画面进入编辑"), 1200);
-                statusBar()->showMessage(QStringLiteral("已截取当前视频画面送入图片编辑器，编辑后可点击「另存副本」保存"), 4500);
+                statusBar()->showMessage(QStringLiteral("可另存截图，也可以点击「返回视频」继续播放"), 4500);
             });
 
     return m_mediaView;
@@ -806,7 +950,7 @@ void MainWindow::overrideRenderModeForSession(RenderEngineMode mode) {
     m_sessionRenderOverride = mode;
     if (m_imageViewport->renderEngineMode() == mode) return;
     m_imageViewport->setRenderEngineMode(mode);
-    m_statusBackend->setText(m_imageViewport->activeBackendName());
+    m_statusBackend = m_imageViewport->activeBackendName();
 }
 
 void MainWindow::openInitialTarget(const QString& path) {
@@ -840,6 +984,10 @@ void MainWindow::resetDocument(bool keepPixels) {
     m_isShowingProgressivePreview = false;
     m_upgradeFailed = false;
     m_isVideoSnapshotDraft = false;
+    m_snapshotOriginDir.clear();
+    m_snapshotSuggestedStem.clear();
+    m_returnVideoPath.clear();
+    m_returnVideoPosition = 0;
     m_protectMultiFrame = false;
     m_openFirstAfterScan = false;
     m_sourceStamp = {};
@@ -965,7 +1113,7 @@ bool MainWindow::confirmDiscardOrSaveEdits() {
     return box.clickedButton() == btnDiscard;
 }
 
-void MainWindow::openFile(QString filePath, bool triggerFolderScan, int knownRow) {
+void MainWindow::openFile(QString filePath, bool triggerFolderScan, int knownRow, qint64 startAtMs) {
     // Own the path across modal dialogs. A folder scan can replace the model while we wait.
     if (filePath.isEmpty()) return;
     if (triggerFolderScan || !m_currentFilePath.isEmpty() || m_isVideoSnapshotDraft) emit targetRequested();
@@ -1027,7 +1175,7 @@ void MainWindow::openFile(QString filePath, bool triggerFolderScan, int knownRow
         auto* player = ensureMediaPlayerCreated();
         m_mainStack->setCurrentWidget(player);
         player->setFullscreenMode(isFullScreen());
-        player->openMedia(absPath, kind);
+        player->openMedia(absPath, kind, startAtMs);
         m_lastDecoderUsed = QStringLiteral("Qt Multimedia (FFmpeg)");
         updateToolbarState();
         updateWindowTitleAndStatus();
@@ -1061,8 +1209,9 @@ void MainWindow::displayLoadedImage(const LoadedImage& loaded, bool resetView) {
         m_editDoc.load(loaded.image, m_currentFilePath);
     }
     m_suppressZoomHud = true;
-    if (resetView) m_imageViewport->setImage(loaded.image, true);
-    else m_imageViewport->upgradeImage(loaded.image);
+    m_imageViewport->showSource(loaded.image,
+        m_isShowingProgressivePreview ? m_lastOriginalSize : loaded.image.size(),
+        !resetView || m_keepImageView);
     m_suppressZoomHud = false;
 
     if (loaded.isAnimated()) {
@@ -1175,7 +1324,7 @@ void MainWindow::navigateBy(int delta, bool autoAdvance) {
 void MainWindow::setSideDrawer(SideDrawerMode mode) {
     const bool preparing = m_loadingImage || m_isShowingProgressivePreview;
     if (mode == SideDrawerMode::Editor && !preparing && (!MediaTypes::isImageKind(m_currentKind) || !m_editDoc.hasImage())) {
-        statusBar()->showMessage(QStringLiteral("请先打开图片，或在视频播放时点击「截图编辑」进入图片编辑器"), 3000);
+        statusBar()->showMessage(QStringLiteral("请先打开图片，或在视频播放时选择「截图 → 送入图片编辑器」进入图片编辑器"), 3000);
         m_actEdit->setChecked(false);
         return;
     }
@@ -1188,6 +1337,7 @@ void MainWindow::setSideDrawer(SideDrawerMode mode) {
     }
 
     m_drawerMode = mode;
+    updateWindowTitleAndStatus();
     m_actEdit->setChecked(mode == SideDrawerMode::Editor);
     m_actPlaylist->setChecked(mode == SideDrawerMode::Playlist);
     m_actMetadata->setChecked(mode == SideDrawerMode::Metadata);
@@ -1200,7 +1350,7 @@ void MainWindow::setSideDrawer(SideDrawerMode mode) {
         return;
     }
 
-    m_sideDrawer->setVisible(true);
+    const bool wasHidden = m_sideDrawer->isHidden();
     if (mode == SideDrawerMode::Editor) {
         if (preparing) {
             statusBar()->showMessage(QStringLiteral("正在加载原图，完成后即可编辑。"), 2500);
@@ -1217,6 +1367,19 @@ void MainWindow::setSideDrawer(SideDrawerMode mode) {
         m_sideDrawer->setCurrentWidget(ensureMetadataPanelCreated());
         refreshMetadataPanelIfVisible();
     }
+    if (wasHidden) {
+        m_sideDrawer->show();
+        const int space = m_splitter->width() - m_splitter->handleWidth();
+        m_splitter->setSizes({std::max(128, space - m_drawerWidth), m_drawerWidth});
+    }
+}
+
+void MainWindow::toggleViewLock() {
+    if (!MediaTypes::isImageKind(m_currentKind)) return;
+    m_keepImageView = !m_keepImageView;
+    updateWindowTitleAndStatus();
+    showHud(m_keepImageView ? QStringLiteral("切图时保持缩放与位置")
+                            : QStringLiteral("切图时自动适应窗口"));
 }
 
 void MainWindow::toggleFullscreenMode() {
@@ -1256,7 +1419,8 @@ void MainWindow::actionOpenFileDialog() {
 QImage MainWindow::currentImageForExport() const {
     if (m_loadingImage || m_isShowingProgressivePreview || !m_editDoc.hasImage()) return {};
     if (m_animBar && m_animBar->hasAnimation()) return m_animBar->currentFrame();
-    return m_editDoc.composedImage();
+    const auto ready = m_imageViewport->adjustedImage(m_editDoc.baseImage(), m_editDoc.liveColor());
+    return ready.isNull() ? m_editDoc.composedImage() : ready;
 }
 
 bool MainWindow::actionSaveOverwrite() {
@@ -1278,7 +1442,7 @@ bool MainWindow::actionSaveOverwrite() {
         if (ans != QMessageBox::Yes) return false;
     }
 
-    const QImage finalImg = m_editDoc.composedImage();
+    const QImage finalImg = currentImageForExport();
     QString err;
     if (!ImageProcessor::saveImage(finalImg, target, QString(), 94, &err, &m_sourceStamp)) {
         QMessageBox::warning(this, QStringLiteral("覆盖保存失败"), err);
@@ -1533,15 +1697,13 @@ void MainWindow::actionDeleteCurrentFile() {
 }
 
 void MainWindow::actionOpenSettings() {
-    SettingsDialog dlg(m_imageViewport->activeBackendName(), m_imageCache->currentBytesUsed(), this);
+    SettingsDialog dlg(m_imageViewport->activeBackendName(), *m_imageCache, this);
     connect(&dlg, &SettingsDialog::settingsApplied, this, [this]() {
         m_sessionRenderOverride.reset();
         applySettings();
         emit settingsAppliedByUser();
     });
-    connect(&dlg, &SettingsDialog::clearCacheRequested, this, [this]() {
-        m_imageCache->clear();
-        m_imageCache->clearThumbnails();
+    connect(&dlg, &SettingsDialog::cacheCleared, this, [this]() {
         statusBar()->showMessage(QStringLiteral("已清空图像内存缓存"), 2500);
     });
     dlg.exec();
@@ -1560,14 +1722,15 @@ void MainWindow::applySettings() {
         m_imageViewport->setRenderEngineMode(targetRender);
     }
     m_imageCache->setMemoryBudgetMB(cfg.cacheBudgetMB());
-    m_statusBackend->setText(m_imageViewport->activeBackendName());
+    m_statusBackend = m_imageViewport->activeBackendName();
 }
 
 void MainWindow::updateWindowTitleAndStatus() {
     if (m_currentFilePath.isEmpty() && !m_isVideoSnapshotDraft) {
         setWindowTitle(QStringLiteral("Iris 轻影"));
         m_statusFile->setText(QStringLiteral("就绪 — 拖放图片、视频或音频文件即可快速打开"));
-        m_statusPerf->clear();
+        m_statusInfo->clear();
+        m_statusFile->setToolTip({});
         return;
     }
 
@@ -1583,34 +1746,44 @@ void MainWindow::updateWindowTitleAndStatus() {
 
     setWindowTitle(QStringLiteral("%1%2%3 — Iris 轻影").arg(dirtyMark, name, posStr));
 
+    const QString details = QDir::toNativeSeparators(m_currentFilePath);
+    m_statusFile->setToolTip(details.isEmpty() ? name : details);
+    m_statusFile->setText(name);
+    QString info;
     if (m_loadingImage) {
-        m_statusFile->setText(QStringLiteral("正在解码 %1...").arg(name));
-        m_statusPerf->clear();
-    } else if (MediaTypes::isImageKind(m_currentKind) && (m_editDoc.hasImage() || m_isShowingProgressivePreview)) {
-        const QSize sz = (m_isShowingProgressivePreview && m_lastOriginalSize.isValid())
-            ? m_lastOriginalSize
-            : m_editDoc.baseImage().size();
-        m_statusFile->setText(QStringLiteral("%1%2  |  %3 × %4")
-                                  .arg(dirtyMark, name)
-                                  .arg(sz.width())
-                                  .arg(sz.height()));
-        if (m_isShowingProgressivePreview) m_statusFile->setText(m_statusFile->text() + QStringLiteral("  (预览)"));
-        if (m_lastDecodeMs >= 0 && !m_isVideoSnapshotDraft) {
-            m_statusPerf->setText(QStringLiteral("解码 %1 ms [%2]").arg(m_lastDecodeMs).arg(m_lastDecoderUsed));
-        } else {
-            m_statusPerf->clear();
-        }
+        info = QStringLiteral("正在加载…");
+    } else if (MediaTypes::isImageKind(m_currentKind)) {
+        const QSize size = (m_isShowingProgressivePreview && m_lastOriginalSize.isValid())
+            ? m_lastOriginalSize : m_editDoc.baseImage().size();
+        if (m_editDoc.isDirty()) info = QStringLiteral("未保存    ");
+        else if (m_isShowingProgressivePreview) info = m_upgradeFailed
+            ? QStringLiteral("原图加载失败    ") : QStringLiteral("预览    ");
+        else if (m_drawerMode == SideDrawerMode::Editor) info = QStringLiteral("原图就绪    ");
+        if (m_keepImageView) info += QStringLiteral("视野锁定    ");
+        if (size.isValid()) info += QStringLiteral("%1 × %2").arg(size.width()).arg(size.height());
+        QString diagnostic = m_statusBackend;
+        if (m_lastDecodeMs >= 0 && !m_isVideoSnapshotDraft)
+            diagnostic += QStringLiteral("\n解码 %1 ms · %2").arg(m_lastDecodeMs).arg(m_lastDecoderUsed);
+        m_statusZoom->setToolTip(diagnostic);
     } else {
-        m_statusFile->setText(QStringLiteral("[%1] %2%3")
-                                  .arg(MediaTypes::mediaKindLabel(m_currentKind), name, posStr));
-        m_statusPerf->setText(m_lastDecoderUsed);
+        info = MediaTypes::mediaKindLabel(m_currentKind);
     }
+    if (m_playlistPanel && m_playlistPanel->filter().active() && !m_isVideoSnapshotDraft) {
+        const auto& filter = m_playlistPanel->filter();
+        const int row = filter.visibleRow(m_currentIndex);
+        info += row < 0 ? QStringLiteral("    筛选 %1 项").arg(filter.rowCount())
+                        : QStringLiteral("    筛选 %1 / %2").arg(row+1).arg(filter.rowCount());
+    } else if (!posStr.isEmpty()) {
+        info += QStringLiteral("    %1 / %2").arg(m_currentIndex+1).arg(m_files.rowCount());
+    }
+    m_statusInfo->setText(info);
 }
 
 void MainWindow::showEvent(QShowEvent* event) {
     QMainWindow::showEvent(event);
     if (!m_titleBarRegistered) {
         m_titleBarRegistered = true;
+        setFocus(Qt::OtherFocusReason);
         ThemeManager::instance().registerWindow(this);
     }
 }
@@ -1639,6 +1812,12 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Escape && m_drawerMode != SideDrawerMode::Hidden &&
+        !isFullScreen() && m_imageViewport->tool() != CanvasTool::Crop && !m_actMagnifier->isChecked()) {
+        setSideDrawer(SideDrawerMode::Hidden);
+        m_mainStack->currentWidget()->setFocus();
+        return;
+    }
     if (qobject_cast<QLineEdit*>(focusWidget()) || qobject_cast<QAbstractSpinBox*>(focusWidget())) {
         QMainWindow::keyPressEvent(event);
         return;
@@ -1685,6 +1864,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
     if (key == Qt::Key_PageDown) { navigateBy(1); return; }
 
     if (mods == Qt::NoModifier) {
+        if (key == Qt::Key_V) { toggleViewLock(); return; }
         if (key == Qt::Key_E) {
             setSideDrawer(m_drawerMode == SideDrawerMode::Editor && !m_upgradeFailed ? SideDrawerMode::Hidden : SideDrawerMode::Editor);
             return;
@@ -1726,7 +1906,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
             m_imageViewport->fitToWindow();
             m_suppressZoomHud = false;
             showHud(QStringLiteral("适应窗口 (%1%)")
-                        .arg(static_cast<int>(std::lround(m_imageViewport->currentZoom() * 100.0))));
+                        .arg(static_cast<int>(std::lround(m_imageViewport->displayZoom() * 100.0))));
             return;
         }
         if (key == Qt::Key_1) {
@@ -1742,7 +1922,7 @@ void MainWindow::keyPressEvent(QKeyEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    if (!confirmDiscardOrSaveEdits()) {
+    if (!m_updateCloseApproved && !confirmDiscardOrSaveEdits()) {
         event->ignore();
         return;
     }

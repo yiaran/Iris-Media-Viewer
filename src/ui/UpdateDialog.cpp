@@ -5,6 +5,13 @@
 #include "core/FileOperations.h"
 #include "core/MediaTypes.h"
 #include "ui/ThemeManager.h"
+#include "ui/WarmHostManager.h"
+#include "update/UpdatePackage.h"
+
+#include <QApplication>
+#include <QFutureWatcher>
+#include <QTimer>
+#include <QtConcurrentRun>
 
 #include <QDesktopServices>
 #include <QDir>
@@ -26,7 +33,8 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
     , m_info(info)
     , m_downloader(this) {
     setWindowTitle(QStringLiteral("发现新版本 — Iris 轻影"));
-    setMinimumSize(500, 390);
+    setMinimumSize(510, 390);
+    resize(610, 480);
     ThemeManager::instance().registerWindow(this);
 
     auto* root = new QVBoxLayout(this);
@@ -36,6 +44,7 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
     auto* heading = new QLabel(
         QStringLiteral("发现新版本：%1（当前 v%2）").arg(m_info.tagName, appinfo::currentVersion()),
         this);
+    heading->setTextFormat(Qt::PlainText);
     heading->setProperty("heading", true);
     root->addWidget(heading);
 
@@ -52,6 +61,7 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
     }
     if (!metaText.isEmpty()) {
         auto* metaLbl = new QLabel(metaText, this);
+        metaLbl->setTextFormat(Qt::PlainText);
         metaLbl->setProperty("muted", true);
         metaLbl->setWordWrap(true);
         root->addWidget(metaLbl);
@@ -69,7 +79,16 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
 
     m_statusLabel = new QLabel(this);
     m_statusLabel->setProperty("muted", true);
-    m_statusLabel->setVisible(false);
+    m_statusLabel->setTextFormat(Qt::PlainText);
+    m_statusLabel->setWordWrap(true);
+    m_usePatch = info.patch.valid();
+    if (info.full.valid()) {
+        const auto bytes = m_usePatch ? info.patch.bytes : info.full.bytes;
+        m_statusLabel->setText(QStringLiteral("%1 · %2。校验通过后重启更新，保留设置、播放记录和个人文件。")
+            .arg(m_usePatch ? QStringLiteral("增量更新") : QStringLiteral("完整更新"), MediaTypes::formatFileSize(bytes)));
+    } else {
+        m_statusLabel->setText(QStringLiteral("此来源或版本不支持自动覆盖，可下载完整包。"));
+    }
     root->addWidget(m_statusLabel);
 
     m_progressBar = new QProgressBar(this);
@@ -83,8 +102,13 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
 
     m_btnSkip = new QPushButton(QStringLiteral("跳过此版本"), this);
     m_btnOpenPage = new QPushButton(QStringLiteral("打开发布页"), this);
-    m_btnDownload = new QPushButton(QStringLiteral("内置下载压缩包..."), this);
-    m_btnDownload->setProperty("accent", true);
+    m_btnDownload = new QPushButton(QStringLiteral("仅下载…"), this);
+    m_btnInstall = new QPushButton(QStringLiteral("下载并更新"), this);
+    m_btnInstall->setProperty("accent", true);
+    m_btnInstall->setVisible(info.full.valid());
+    m_btnInstall->setEnabled(info.full.valid());
+    m_btnInstall->setDefault(info.full.valid());
+    m_btnDownload->setProperty("accent", !info.full.valid());
     m_btnDownload->setEnabled(!m_info.assetDownloadUrl.isEmpty());
     if (m_info.assetDownloadUrl.isEmpty()) {
         m_btnDownload->setToolTip(QStringLiteral("该 Release 未附带可下载的压缩包资产，请前往发布页查看"));
@@ -96,6 +120,7 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
     btnRow->addWidget(m_btnOpenPage);
     btnRow->addWidget(m_btnDownload);
     btnRow->addWidget(m_btnClose);
+    btnRow->addWidget(m_btnInstall);
     root->addLayout(btnRow);
 
     connect(m_btnSkip, &QPushButton::clicked, this, [this]() {
@@ -105,10 +130,11 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
         accept();
     });
     connect(m_btnOpenPage, &QPushButton::clicked, this, [this]() {
-        if (!m_info.htmlUrl.isEmpty()) {
+        if (QUrl(m_info.htmlUrl).scheme() == QStringLiteral("https")) {
             QDesktopServices::openUrl(QUrl(m_info.htmlUrl));
         }
     });
+    connect(m_btnInstall, &QPushButton::clicked, this, &UpdateDialog::startInstall);
     connect(m_btnDownload, &QPushButton::clicked, this, &UpdateDialog::onStartDownload);
     connect(m_btnClose, &QPushButton::clicked, this, [this]() {
         if (m_downloader.isDownloading()) {
@@ -132,15 +158,16 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
     });
 
     connect(&m_downloader, &UpdateChecker::downloadFinished, this,
-            [this](bool ok, const QString& savedPath, const QString& errMsg) {
-                m_btnDownload->setEnabled(!m_info.assetDownloadUrl.isEmpty());
-                m_btnClose->setText(QStringLiteral("关闭"));
+            [this](bool ok, const QString& savedPath, const QString& errMsg, bool canceled) {
                 if (!ok) {
-                    m_progressBar->setVisible(false);
-                    m_statusLabel->setText(errMsg);
+                    showFailure(errMsg, canceled);
                     return;
                 }
-                m_lastSavedPath = savedPath;
+                if (m_package) {
+                    verifyDownload();
+                    return;
+                }
+                setBusy(false, QStringLiteral("已下载完整包。"));
                 m_progressBar->setRange(0, 100);
                 m_progressBar->setValue(100);
                 m_statusLabel->setText(QStringLiteral("下载完成：%1").arg(savedPath));
@@ -148,7 +175,7 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
                 const auto ans = QMessageBox::information(
                     this,
                     QStringLiteral("下载完成"),
-                    QStringLiteral("新版压缩包已保存至：\n%1\n\n是否在资源管理器中定位该文件？解压后覆盖原目录即可完成升级。")
+                    QStringLiteral("已保存至：\n%1\n\n是否在资源管理器中定位该文件？请先核对发布方和文件校验值。")
                         .arg(QDir::toNativeSeparators(savedPath)),
                     QMessageBox::Yes | QMessageBox::No,
                     QMessageBox::Yes);
@@ -159,7 +186,74 @@ UpdateDialog::UpdateDialog(const ReleaseInfo& info, QWidget* parent)
 }
 
 UpdateDialog::~UpdateDialog() {
+    disconnect(&m_downloader, nullptr, this, nullptr);
     m_downloader.cancelDownload();
+}
+
+void UpdateDialog::setBusy(bool busy, const QString& message) {
+    m_btnInstall->setEnabled(!busy && m_info.full.valid());
+    m_btnDownload->setEnabled(!busy && !m_info.assetDownloadUrl.isEmpty());
+    m_btnSkip->setEnabled(!busy);
+    m_btnClose->setText(busy ? QStringLiteral("取消下载") : QStringLiteral("关闭"));
+    m_progressBar->setVisible(busy);
+    m_progressBar->setRange(0, busy ? 0 : 100);
+    m_statusLabel->setText(message);
+}
+
+void UpdateDialog::startInstall() {
+    QString error;
+    m_package = UpdatePackage::create(QCoreApplication::applicationDirPath(), error);
+    if (!m_package) { setBusy(false, error); return; }
+    const auto asset = m_usePatch ? m_info.patch : m_info.full;
+    setBusy(true, QStringLiteral("正在连接 GitHub…"));
+    m_downloader.downloadAsset(asset.url, m_package->archivePath(), asset.bytes);
+}
+
+void UpdateDialog::showFailure(const QString& error, bool canceled) {
+    if (m_package && m_usePatch && !canceled) {
+        m_usePatch = false;
+        m_btnInstall->setText(QStringLiteral("改用完整包"));
+        setBusy(false, QStringLiteral("%1 可改用完整包（%2）。")
+            .arg(error, MediaTypes::formatFileSize(m_info.full.bytes)));
+    } else {
+        setBusy(false, error);
+    }
+    m_package.reset();
+}
+
+void UpdateDialog::verifyDownload() {
+    setBusy(true, QStringLiteral("正在核对更新包和当前程序文件…"));
+    m_btnClose->setText(QStringLiteral("取消"));
+    auto* watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher]() {
+        const auto error = watcher->result();
+        watcher->deleteLater();
+        if (!isVisible()) return;
+        if (!error.isEmpty()) {
+            showFailure(error);
+            return;
+        }
+        const auto answer = QMessageBox::question(this, QStringLiteral("重启并更新"),
+            QStringLiteral("已校验 %1。现在关闭当前 Iris 的所有窗口并原地更新吗？\n"
+                           "如有未保存的编辑，会逐一询问。取消退出会停止本次更新。").arg(m_info.tagName),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+        if (answer != QMessageBox::Yes) { reject(); return; }
+        auto* manager = qApp->findChild<WarmHostManager*>(Qt::FindDirectChildrenOnly);
+        if (!manager) {
+            setBusy(false, QStringLiteral("当前启动方式无法重启更新，请从 Iris.exe 启动。"));
+            return;
+        }
+        m_installRequested = true;
+        QTimer::singleShot(0, manager, [manager, package = m_package]() { manager->restartToUpdate(package); });
+        accept();
+    });
+    const auto asset = m_usePatch ? m_info.patch : m_info.full;
+    watcher->setFuture(QtConcurrent::run([package = m_package, asset, version = m_info.version, delta = m_usePatch]() {
+        QString error;
+        if (!package->stageArchive(asset, version, delta, error) && error.isEmpty())
+            error = QStringLiteral("更新包验证失败，未替换文件。");
+        return error;
+    }));
 }
 
 void UpdateDialog::onStartDownload() {
@@ -184,14 +278,9 @@ void UpdateDialog::onStartDownload() {
         return;
     }
 
-    m_statusLabel->setVisible(true);
-    m_statusLabel->setText(QStringLiteral("正在连接 GitHub 下载..."));
-    m_progressBar->setVisible(true);
-    m_progressBar->setRange(0, 0);
-    m_btnDownload->setEnabled(false);
-    m_btnClose->setText(QStringLiteral("取消下载"));
-
-    m_downloader.downloadAsset(m_info.assetDownloadUrl, savePath);
+    m_package.reset();
+    setBusy(true, QStringLiteral("正在连接 GitHub…"));
+    m_downloader.downloadAsset(m_info.assetDownloadUrl, savePath, m_info.assetSizeBytes);
 }
 
 } // namespace iris

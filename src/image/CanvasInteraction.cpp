@@ -36,6 +36,11 @@ QRectF CanvasInteraction::imageRectOnWidget(const QSize& viewportSize) const {
     const double h = m_state.image.height() * m_state.zoom;
     const double cx = viewportSize.width() * 0.5 + m_state.panOffset.x();
     const double cy = viewportSize.height() * 0.5 + m_state.panOffset.y();
+    if (m_state.fitMode == FitMode::ActualPixels) {
+        // Align pixel edges even when the viewport and image have different parity.
+        return QRectF(std::round((cx - w * 0.5) * m_pixelRatio) / m_pixelRatio,
+                      std::round((cy - h * 0.5) * m_pixelRatio) / m_pixelRatio, w, h);
+    }
     return QRectF(cx - w * 0.5, cy - h * 0.5, w, h);
 }
 
@@ -75,10 +80,11 @@ void CanvasInteraction::fitToWindow(const QSize& viewportSize) {
     emit repaintNeeded();
 }
 
-void CanvasInteraction::setActualPixels() {
+void CanvasInteraction::setActualPixels(double deviceRatio, double previewScale) {
     stopZoomAnimation();
     m_state.fitMode = FitMode::ActualPixels;
-    m_state.zoom = 1.0;
+    m_pixelRatio = std::max(1.0, deviceRatio);
+    m_state.zoom = previewScale / m_pixelRatio;
     m_state.panOffset = QPointF(0.0, 0.0);
     emit zoomChanged(m_state.zoom);
     emit repaintNeeded();

@@ -15,7 +15,8 @@
 
 class QAction;
 class QLabel;
-class QPushButton;
+class QSplitter;
+class QToolButton;
 class QStackedWidget;
 class QToolBar;
 class QVBoxLayout;
@@ -27,6 +28,7 @@ class EditToolbar;
 class FilmstripWidget;
 class ImageViewportWidget;
 class MediaPlayerView;
+class IMediaBackend;
 class MetadataPanel;
 class OverlayHudWidget;
 class PlaylistPanel;
@@ -48,6 +50,7 @@ public:
 
 signals:
     void settingsAppliedByUser();
+    void updateCheckRequested();
     void imageDecoded(qint64 decodeMs, bool preview, bool cacheHit);
     void contentPresented();
     void contentFailed();
@@ -56,6 +59,7 @@ signals:
 
 protected:
     void showEvent(QShowEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void dragEnterEvent(QDragEnterEvent* event) override;
     void dropEvent(QDropEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
@@ -63,6 +67,8 @@ protected:
 
 private:
     friend class ViewerBenchmark;
+    friend class WarmHostManager;
+    bool m_updateCloseApproved = false;
     enum class SideDrawerMode {
         Hidden = 0,
         Editor,
@@ -82,7 +88,7 @@ private:
     PlaylistPanel* ensurePlaylistPanelCreated();
     MetadataPanel* ensureMetadataPanelCreated();
     FilmstripWidget* ensureFilmstripCreated();
-    MediaPlayerView* ensureMediaPlayerCreated();
+    MediaPlayerView* ensureMediaPlayerCreated(IMediaBackend* backend = nullptr);
     OverlayHudWidget* ensureHudCreated();
     void showHud(const QString& text, int holdMs = 900);
 
@@ -99,7 +105,7 @@ private:
     bool matchesRequest(const QString& path, quint64 token, const ImageCache::Tracker& owner) const;
     QImage currentImageForExport() const;
     void freezeAnimatedFrameForEdit();
-    void openFile(QString filePath, bool triggerFolderScan = true, int knownRow = -1);
+    void openFile(QString filePath, bool triggerFolderScan = true, int knownRow = -1, qint64 startAtMs = -1);
     void openFolder(const QString& dirPath);
     void displayLoadedImage(const LoadedImage& loaded, bool resetView);
     void onImageStage2Upgraded(const QString& path, const LoadedImage& fullLoaded, quint64 token,
@@ -111,7 +117,9 @@ private:
     void navigateBy(int delta, bool respectShuffle = false);
     void setSideDrawer(SideDrawerMode mode);
     void toggleFullscreenMode();
+    void toggleViewLock();
     void updateToolbarState();
+    void layoutCommands(bool force = false);
     void performUndo();
     void performRedo();
 
@@ -141,7 +149,18 @@ private:
     QAction* m_actZoomIn = nullptr;
     QAction* m_actMagnifier = nullptr;
     QAction* m_actEdit = nullptr;
-    QPushButton* m_btnFileOps = nullptr;
+    QAction* m_actReturnVideo = nullptr;
+    struct QuickCommand {
+        QAction* command;
+        QAction* button;
+        int minWidth;
+    };
+    QList<QuickCommand> m_quickCommands;
+    int m_layoutMode = -1;
+    QToolButton* m_moreButton = nullptr;
+    QAction* m_actSettings = nullptr;
+    QAction* m_navigationDivider = nullptr;
+    QAction* m_zoomDivider = nullptr;
     QAction* m_actFileCopy = nullptr;
     QAction* m_actFileSaveAs = nullptr;
     QAction* m_actFileRename = nullptr;
@@ -154,6 +173,8 @@ private:
 
     // Central stages
     QVBoxLayout* m_outerVLayout = nullptr;
+    QSplitter* m_splitter = nullptr;
+    int m_drawerWidth = 336;
     QStackedWidget* m_mainStack = nullptr;
     QWidget* m_welcomePage = nullptr;
     QWidget* m_imageStage = nullptr;
@@ -173,10 +194,10 @@ private:
 
     // Status bar widgets
     QLabel* m_statusFile = nullptr;
-    QLabel* m_statusPerf = nullptr;
+    QLabel* m_statusInfo = nullptr;
     QLabel* m_statusZoom = nullptr;
     QLabel* m_statusPixel = nullptr;
-    QLabel* m_statusBackend = nullptr;
+    QString m_statusBackend;
 
     // Session state
     QString m_currentDir;
@@ -204,9 +225,12 @@ private:
     bool m_upgradeFailed = false;
     bool m_protectMultiFrame = false;
     bool m_isShowingProgressivePreview = false;
+    bool m_keepImageView = false;
     bool m_isVideoSnapshotDraft = false;
     QString m_snapshotSuggestedStem;
     QString m_snapshotOriginDir;
+    QString m_returnVideoPath;
+    qint64 m_returnVideoPosition = 0;
     bool m_wasMaximizedBeforeFs = false;
     bool m_titleBarRegistered = false;
     bool m_suppressZoomHud = false;

@@ -11,6 +11,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <atomic>
 #include <cmath>
 
 namespace iris {
@@ -70,7 +71,8 @@ struct AnnotationItem {
 class ImageProcessor {
 public:
     // Multi-core CPU color adjustment (matches GPU GLSL shader math identically)
-    static QImage applyColorAdjustments(const QImage& src, const ColorAdjustments& adj);
+    static QImage applyColorAdjustments(const QImage& src, const ColorAdjustments& adj,
+                                        const std::atomic_bool* canceled = nullptr);
 
     // Geometry transforms
     static QImage crop(const QImage& src, const QRect& rect);

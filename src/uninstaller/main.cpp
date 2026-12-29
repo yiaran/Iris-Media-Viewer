@@ -6,6 +6,8 @@
 #endif
 
 #include "core/IrisRegistrySpec.h"
+#include "update/PortableFiles.h"
+#include "update/ApplyUpdate.h"
 
 #include <windows.h>
 #include <commctrl.h>
@@ -246,82 +248,23 @@ void cleanRegistryAssociations() {
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
-bool plainEntry(const fs::path& path, bool directory) {
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_REPARSE_POINT) &&
-           !!(attr & FILE_ATTRIBUTE_DIRECTORY) == directory;
-}
+using iris::portable::plainEntry;
+using iris::portable::sha256;
+using iris::portable::kManifest;
 
-constexpr wchar_t kManifest[] = L"iris-payload.sha256";
 struct PayloadFile {
     fs::path relative;
     std::string digest;
 };
 
-bool allowedPayload(const fs::path& relative) {
-    if (relative.empty() || relative.is_absolute() || relative.has_root_path()) return false;
-    const auto name = toLower(relative.filename().wstring());
-    if (!relative.has_parent_path() && (name == L"iris.exe" || name == L"irishost.exe" || name == L"uninstall.exe"))
-        return true;
-    if (relative.extension() != L".dll" || name.find_first_not_of(L"abcdefghijklmnopqrstuvwxyz0123456789_+.-") != std::wstring::npos)
-        return false;
-    const auto parent = relative.parent_path().wstring();
-    static const wchar_t* folders[]{L"", L"generic", L"iconengines", L"imageformats", L"multimedia",
-                                    L"networkinformation", L"platforms", L"styles", L"tls"};
-    return std::find(std::begin(folders), std::end(folders), parent) != std::end(folders);
-}
-
-std::string sha256(const fs::path& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return {};
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0) < 0) return {};
-    unsigned char data[65536];
-    bool ok = true;
-    while (input) {
-        input.read(reinterpret_cast<char*>(data), sizeof(data));
-        if (input.gcount() && BCryptHashData(hash, data, static_cast<ULONG>(input.gcount()), 0) < 0) {
-            ok = false;
-            break;
-        }
-    }
-    unsigned char digest[32];
-    ok = ok && input.eof() && !input.bad() && BCryptFinishHash(hash, digest, sizeof(digest), 0) >= 0;
-    BCryptDestroyHash(hash);
-    if (!ok) return {};
-    static constexpr char hex[] = "0123456789ABCDEF";
-    std::string out;
-    for (auto byte : digest) {
-        out += hex[byte >> 4];
-        out += hex[byte & 15];
-    }
-    return out;
-}
-
 bool readPayload(const fs::path& dir, const fs::path& self, std::vector<PayloadFile>& payload) {
-    if (!plainEntry(dir, true) || !plainEntry(dir / kManifest, false) ||
-        !plainEntry(self, false) || !samePathInsensitive(dir / L"Uninstall.exe", self)) return false;
-    std::error_code ec;
-    if (fs::file_size(dir / kManifest, ec) > 128 * 1024 || ec) return false;
-    std::ifstream input(dir / kManifest);
-    bool launcher = false, host = false, uninstaller = false;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (line.size() < 67 || line.size() > 512 || line.substr(64, 2) != "  " ||
-            line.substr(0, 64).find_first_not_of("0123456789ABCDEF") != std::string::npos ||
-            line.substr(66).find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+.-\\") != std::string::npos)
-            return false;
-        const fs::path relative(line.substr(66));
-        if (!allowedPayload(relative)) return false;
-        if (relative == L"Uninstall.exe") {
-            uninstaller = sha256(self) == line.substr(0, 64);
-            continue;
-        }
-        if (relative == L"Iris.exe") launcher = true;
-        if (relative == L"IrisHost.exe") host = true;
-        payload.push_back({relative, line.substr(0, 64)});
+    iris::portable::Manifest entries;
+    if (!plainEntry(self, false) || !samePathInsensitive(dir / L"Uninstall.exe", self) ||
+        !iris::portable::readManifest(dir, entries) || entries.at(L"Uninstall.exe") != sha256(self)) return false;
+    for (const auto& [relative, hash] : entries) {
+        if (relative != L"Uninstall.exe") payload.push_back({relative, hash});
     }
-    return input.eof() && launcher && host && uninstaller;
+    return true;
 }
 
 void removeSettings(const fs::path& dir) {
@@ -647,6 +590,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     if (!length || length >= std::size(exeBuf)) return 1;
     g_state.selfExe = fs::path(exeBuf).lexically_normal();
     g_state.appDir = g_state.selfExe.parent_path();
+    // This entry point is only enabled for the ephemeral maintenance copy.
+    if (g_state.selfExe.filename() == iris::portable::kApplyExe)
+        return iris::portable::runUpdate(g_state.selfExe);
+    if (GetFileAttributesW((g_state.appDir / L".iris-updating").c_str()) != INVALID_FILE_ATTRIBUTES)
+        return 1;
 
     g_state.portable = GetFileAttributesW((g_state.appDir / L"portable.flag").c_str()) != INVALID_FILE_ATTRIBUTES;
     if (g_state.portable) {

@@ -185,7 +185,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 renderFlag = L"cpu";
             } else if (lower == L"--gpu") {
                 renderFlag = L"gpu";
-            } else if (lower == L"--no-ipc" || lower == L"--background" ||
+            } else if (lower == L"--no-ipc" || lower == L"--background" || lower == L"--upgrade-folder" ||
                        lower == L"--help" || lower == L"-h" ||
                        lower == L"--version" || lower == L"-v") {
                 bypassIpc = true;
@@ -228,6 +228,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
     }
 
+    if (GetFileAttributesW((selfExe.parent_path() / L".iris-updating").c_str()) != INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(nullptr, L"正在更新 Iris，请稍后再打开文件。", L"Iris 轻影", MB_OK | MB_ICONINFORMATION);
+        return 1;
+    }
     if (!warmLogPath.empty()) SetEnvironmentVariableW(L"IRIS_LAUNCH_TICK", std::to_wstring(startTickMs).c_str());
     return spawnHostProcess(hostExe, forwardArgs, waitForHost);
 }

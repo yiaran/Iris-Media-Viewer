@@ -31,7 +31,9 @@ public:
                                               const QString& hostExePath,
                                               int delayMs = 12000,
                                               QString* errorOut = nullptr);
-    static bool isBackgroundAutoStartEnabled();
+    static bool commandTargets(const QString& command, const QString& exePath);
+    static void refreshRegisteredVersion();
+    static bool isBackgroundAutoStartEnabled(const QString& hostExePath);
 
     // Runtime performance & foreground helpers for warm resident host
     static void trimWorkingSet();

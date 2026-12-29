@@ -23,19 +23,17 @@ namespace iris {
 EditToolbar::EditToolbar(QWidget* parent)
     : QWidget(parent) {
     setProperty("sidePanel", true);
-    setMinimumWidth(290);
-    setMaximumWidth(360);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(10, 10, 10, 10);
     root->setSpacing(8);
 
-    auto* title = new QLabel(QStringLiteral("图片编辑工作台"), this);
+    auto* title = new QLabel(QStringLiteral("图片编辑"), this);
     title->setProperty("heading", true);
     root->addWidget(title);
 
     auto* tabs = new QTabWidget(this);
-    tabs->setFocusPolicy(Qt::NoFocus);
+    tabs->setFocusPolicy(Qt::TabFocus);
     tabs->addTab(buildGeometryTab(), QStringLiteral("几何"));
     tabs->addTab(buildColorTab(), QStringLiteral("调色"));
     tabs->addTab(buildAnnotateTab(), QStringLiteral("标注"));
@@ -68,11 +66,11 @@ EditToolbar::EditToolbar(QWidget* parent)
 
     root->addWidget(footer, 0);
 
-    // Prevent buttons, sliders, checkboxes, and combos from hijacking Space/Arrow shortcuts
-    for (auto* w : findChildren<QPushButton*>()) w->setFocusPolicy(Qt::NoFocus);
-    for (auto* w : findChildren<QSlider*>()) w->setFocusPolicy(Qt::NoFocus);
-    for (auto* w : findChildren<QCheckBox*>()) w->setFocusPolicy(Qt::NoFocus);
-    for (auto* w : findChildren<QComboBox*>()) w->setFocusPolicy(Qt::NoFocus);
+    // Mouse clicks leave the viewer shortcuts active. Tab still reaches each control.
+    for (auto* w : findChildren<QPushButton*>()) w->setFocusPolicy(Qt::TabFocus);
+    for (auto* w : findChildren<QSlider*>()) w->setFocusPolicy(Qt::TabFocus);
+    for (auto* w : findChildren<QCheckBox*>()) w->setFocusPolicy(Qt::TabFocus);
+    for (auto* w : findChildren<QComboBox*>()) w->setFocusPolicy(Qt::TabFocus);
 
     connect(m_btnUndo, &QPushButton::clicked, this, &EditToolbar::undoRequested);
     connect(m_btnRedo, &QPushButton::clicked, this, &EditToolbar::redoRequested);
@@ -171,7 +169,7 @@ QWidget* EditToolbar::buildGeometryTab() {
     m_angleSpin->setSingleStep(0.5);
     m_angleSpin->setDecimals(1);
     m_angleSpin->setSuffix(QStringLiteral("°"));
-    m_angleSpin->setFixedWidth(74);
+    m_angleSpin->setFixedWidth(92);
     angleRow->addWidget(new QLabel(QStringLiteral("角度:"), rotGroup));
     angleRow->addWidget(m_angleSlider, 1);
     angleRow->addWidget(m_angleSpin);
@@ -323,7 +321,7 @@ QWidget* EditToolbar::buildColorTab() {
     connect(btnReset, &QPushButton::clicked, this, &EditToolbar::resetLiveColorRequested);
     connect(btnCommit, &QPushButton::clicked, this, &EditToolbar::commitLiveColorRequested);
 
-    auto* tip = new QLabel(QStringLiteral("提示：在 GPU 硬件加速模式下调色通过 GLSL 着色器实时渲染，0 卡顿；保存时将自动应用当前调色效果。"), page);
+    auto* tip = new QLabel(QStringLiteral("拖动滑块预览效果。保存时会将当前调色应用到原始分辨率。"), page);
     tip->setWordWrap(true);
     tip->setProperty("muted", true);
     tip->setStyleSheet(QStringLiteral("font-size: 11px;"));

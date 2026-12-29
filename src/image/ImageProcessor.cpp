@@ -31,7 +31,7 @@ inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
-void processBand(uchar* pixels, qsizetype stride, int width, const ColorAdjustments& adj, int yStart, int yEnd) {
+void processBand(uchar* pixels, qsizetype stride, int width, const ColorAdjustments& adj, int yStart, int yEnd, const std::atomic_bool* canceled) {
     const float contrastFactor = (adj.contrast >= 0.0f)
         ? (1.0f / std::max(0.05f, 1.0f - adj.contrast * 0.85f))
         : (1.0f + adj.contrast * 0.85f);
@@ -42,6 +42,7 @@ void processBand(uchar* pixels, qsizetype stride, int width, const ColorAdjustme
     const float tempB = -adj.temperature * 0.14f;
 
     for (int y = yStart; y < yEnd; ++y) {
+        if (canceled && !(y & 15) && canceled->load(std::memory_order_relaxed)) return;
         QRgb* line = reinterpret_cast<QRgb*>(pixels + y * stride);
         for (int x = 0; x < width; ++x) {
             const QRgb px = line[x];
@@ -128,7 +129,9 @@ void drawArrow(QPainter& p, const QPointF& start, const QPointF& end, int stroke
 
 } // namespace
 
-QImage ImageProcessor::applyColorAdjustments(const QImage& src, const ColorAdjustments& adj) {
+QImage ImageProcessor::applyColorAdjustments(const QImage& src, const ColorAdjustments& adj,
+                                               const std::atomic_bool* canceled) {
+    if (canceled && *canceled) return {};
     if (src.isNull() || adj.isIdentity()) {
         return src;
     }
@@ -157,12 +160,13 @@ QImage ImageProcessor::applyColorAdjustments(const QImage& src, const ColorAdjus
         QtConcurrent::blockingMap(indices, [&](int b) {
             const int y0 = b * rowsPerBand;
             const int y1 = std::min(h, y0 + rowsPerBand);
-            processBand(pixels, stride, width, adj, y0, y1);
+            processBand(pixels, stride, width, adj, y0, y1, canceled);
         });
     } else {
-        processBand(pixels, stride, width, adj, 0, h);
+        processBand(pixels, stride, width, adj, 0, h, canceled);
     }
 
+    if (canceled && *canceled) return {};
     return std::move(working).convertToFormat(QImage::Format_ARGB32_Premultiplied);
 }
 
@@ -213,6 +217,8 @@ QImage ImageProcessor::resize(const QImage& src, const QSize& newSize, bool smoo
     if (src.size() == newSize) {
         return src;
     }
+    // Avoid allocating a pathological target requested through the resize editor.
+    if (qint64(newSize.width()) * newSize.height() > (1024LL * 1024 * 1024) / 4) return {};
     return src.scaled(newSize,
                       Qt::IgnoreAspectRatio,
                       smooth ? Qt::SmoothTransformation : Qt::FastTransformation);

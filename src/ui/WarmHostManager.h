@@ -17,6 +17,8 @@ class QTimer;
 namespace iris {
 
 class MainWindow;
+class UpdatePackage;
+class UpdateChecker;
 
 // Manages optional low-footprint background residency, Named Pipe IPC listener,
 // single pre-warmed standby MainWindow pool, shared ImageCache, and system tray icon.
@@ -46,10 +48,14 @@ public:
                                  const QString& warmLogPath = QString(),
                                  bool allowReuseExisting = true);
 
+    void enableUpdateSchedule();
     void broadcastSettingsChanged();
     void quitCompletely();
+    void restartToUpdate(const std::shared_ptr<UpdatePackage>& package);
 
 private:
+    void refreshUpdateSchedule();
+    void checkForUpdates(bool silent);
     void startPipeServer();
     void stopPipeServer();
     void pipeServerLoop();
@@ -74,6 +80,9 @@ private:
 
     QSystemTrayIcon* m_trayIcon = nullptr;
     QMenu* m_trayMenu = nullptr;
+    QTimer* m_updateTimer = nullptr;
+    QPointer<UpdateChecker> m_activeCheck;
+    bool m_scheduleEnabled = false;
     QTimer* m_standbyTimer = nullptr;
     QTimer* m_trimTimer = nullptr;
     QTimer* m_priorityRestoreTimer = nullptr;

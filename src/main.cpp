@@ -1,18 +1,22 @@
 #include "core/AppConfig.h"
 #include "core/AppVersion.h"
-#include "core/UpdateChecker.h"
+#include "update/UpdatePackage.h"
 #include "core/WinIntegration.h"
 #include "ui/MainWindow.h"
 #include "ui/LaunchMetrics.h"
 #include "ui/ThemeManager.h"
-#include "ui/UpdateDialog.h"
 #include "ui/WarmHostManager.h"
 
 #include <QApplication>
 #include <QCommandLineParser>
-#include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QDir>
+#include <QFileDialog>
+#include <QFutureWatcher>
+#include <QMessageBox>
+#include <QProgressDialog>
+#include <QtConcurrentRun>
 #include <QIcon>
 #include <QImageReader>
 #include <QSurfaceFormat>
@@ -93,6 +97,9 @@ int main(int argc, char* argv[]) {
     QCommandLineOption warmLogOpt(QStringLiteral("warm-log"),
                                   QStringLiteral("记录热启动端到端耗时日志"),
                                   QStringLiteral("logfile"));
+    QCommandLineOption upgradeFolder(QStringLiteral("upgrade-folder"),
+        QStringLiteral("从当前便携包升级另一个已退出的 Iris 目录"));
+    parser.addOption(upgradeFolder);
     parser.addOption(cpuOpt);
     parser.addOption(gpuOpt);
     parser.addOption(bgOpt);
@@ -126,7 +133,38 @@ int main(int argc, char* argv[]) {
         return app.exec();
     }
 
-    iris::WarmHostManager hostManager;
+    if (parser.isSet(upgradeFolder)) {
+        // One-time bridge for 1.1.0, which only knew how to download an archive.
+        const QString target = QFileDialog::getExistingDirectory(nullptr, QStringLiteral("请选择已退出的旧版 Iris.exe 所在目录"));
+        if (target.isEmpty()) return 0;
+        if (QMessageBox::question(nullptr, QStringLiteral("覆盖升级"),
+                QStringLiteral("使用当前 v%1 升级以下目录并启动新版？\n%2\n\n仅替换校验过的程序文件，保留设置和个人文件。")
+                    .arg(iris::appinfo::currentVersion(), QDir::toNativeSeparators(target)),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return 0;
+        QString error;
+        const auto package = iris::UpdatePackage::create(target, error);
+        if (package) {
+            QProgressDialog progress(QStringLiteral("正在校验两个版本的文件…"), QStringLiteral("取消"), 0, 0);
+            progress.setWindowTitle(QStringLiteral("升级 Iris"));
+            QFutureWatcher<QString> watcher;
+            QObject::connect(&watcher, &QFutureWatcher<QString>::finished, &progress, &QDialog::accept);
+            watcher.setFuture(QtConcurrent::run([package, source = app.applicationDirPath()] {
+                QString reason;
+                package->stageLocal(source, reason);
+                return reason;
+            }));
+            if (progress.exec() != QDialog::Accepted) return 0;
+            error = watcher.result();
+            if (error.isEmpty() && package->launch(error)) return 0;
+        }
+        QMessageBox::warning(nullptr, QStringLiteral("无法升级"), error);
+        return 1;
+    }
+
+    iris::WarmHostManager hostManager(&app);
+    iris::UpdatePackage::finishRestart();
+
+    if (!parser.isSet(noIpcOpt)) hostManager.enableUpdateSchedule();
 
     // Silent background warmup mode (e.g., Windows startup auto-warm)
     if (parser.isSet(bgOpt)) {
@@ -155,33 +193,6 @@ int main(int argc, char* argv[]) {
     QTimer::singleShot(80, &app, [&app]() {
         app.setWindowIcon(QIcon(QStringLiteral(":/icons/iris.svg")));
     });
-
-    // Optional silent update check (OFF by default; only runs after 15s idle and >= 24h since last check)
-    if (iris::AppConfig::instance().autoCheckUpdates()) {
-        QTimer::singleShot(15000, &hostManager, [&hostManager]() {
-            const auto& cfg = iris::AppConfig::instance();
-            if (!cfg.autoCheckUpdates()) {
-                return;
-            }
-            const qint64 nowSec = QDateTime::currentSecsSinceEpoch();
-            if (cfg.lastUpdateCheckEpochSec() > 0 && (nowSec - cfg.lastUpdateCheckEpochSec()) < 86400) {
-                return;
-            }
-            auto* checker = new iris::UpdateChecker(&hostManager);
-            QObject::connect(checker, &iris::UpdateChecker::updateAvailable, &hostManager,
-                             [checker](const iris::ReleaseInfo& info, bool) {
-                                 checker->deleteLater();
-                                 if (iris::AppConfig::instance().skippedUpdateVersion() == info.version) {
-                                     return;
-                                 }
-                                 iris::UpdateDialog dlg(info, nullptr);
-                                 dlg.exec();
-                             });
-            QObject::connect(checker, &iris::UpdateChecker::upToDate, checker, &QObject::deleteLater);
-            QObject::connect(checker, &iris::UpdateChecker::checkFailed, checker, &QObject::deleteLater);
-            checker->checkLatestRelease(QString(), true);
-        });
-    }
 
     return app.exec();
 }

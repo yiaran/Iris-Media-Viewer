@@ -25,7 +25,11 @@ public:
 
     void setMemoryBudgetMB(int mb);
     int memoryBudgetMB() const { return m_budgetMB; }
-    qint64 currentBytesUsed() const { return m_images.totalCost() + m_thumbs.totalCost(); }
+    // Reusable allocations in this host. Excludes visible images, GPU textures and
+    // decoder scratch buffers, which cannot be reclaimed by trimming an LRU.
+    qint64 currentBytesUsed() const { return m_images.totalCost() + m_thumbs.totalCost() + m_auxBytes; }
+    qint64 availableFor(const QObject* owner) const;
+    void account(QObject* owner, qint64 bytes);
     int cachedCount() const { return int(m_images.size()); }
 
     std::optional<LoadedImage> get(const QString& filePath);
@@ -47,6 +51,8 @@ public:
     void clearThumbnails();
 
 signals:
+    void budgetChanged();
+    void renderCachesCleared();
     void imageReady(const QString& path, const iris::LoadedImage& image, quint64 token, const Tracker& owner);
     void imageUpgraded(const QString& path, const iris::LoadedImage& image, quint64 token, const Tracker& owner);
     void thumbnailReady(const QString& filePath, const QImage& thumbnail);
@@ -90,6 +96,8 @@ private:
     void pruneThumbnails();
 
     int m_budgetMB = 384;
+    QHash<const QObject*, qint64> m_aux;
+    qint64 m_auxBytes = 0;
     QCache<QString, LoadedImage> m_images;
     QCache<QString, Thumbnail> m_thumbs;
     QHash<QString, JobPtr> m_jobs;

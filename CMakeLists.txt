@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(Iris
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Iris — 轻便高性能图片、视频与音频播放器"
     LANGUAGES CXX
 )
@@ -35,6 +35,11 @@ find_package(Qt6 REQUIRED COMPONENTS
     MultimediaWidgets
 )
 
+if(WIN32)
+    # QZipReader is provided by QtCore. No new DLLs or shell utilities in the update path.
+    find_package(Qt6 REQUIRED COMPONENTS CorePrivate)
+endif()
+
 if(IRIS_BUILD_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Test)
 endif()
@@ -44,6 +49,8 @@ set(IRIS_ENGINE_SOURCES
     src/core/AppVersion.h
     src/core/AppConfig.h
     src/core/AppConfig.cpp
+    src/core/StateStore.h
+    src/core/StateStore.cpp
     src/core/MediaTypes.h
     src/core/MediaTypes.cpp
     src/core/MediaListModel.h
@@ -91,6 +98,8 @@ target_link_libraries(iris_core PUBLIC
 )
 
 if(WIN32)
+    target_sources(iris_core PRIVATE src/update/PortableFiles.cpp src/update/UpdatePackage.cpp)
+    target_link_libraries(iris_core PRIVATE Qt6::CorePrivate bcrypt version)
     target_link_libraries(iris_core PUBLIC
         dwmapi
         windowscodecs
@@ -243,12 +252,15 @@ if(WIN32)
     add_executable(IrisUninstaller WIN32
         src/uninstaller/main.cpp
         src/uninstaller/uninstaller.rc
+        src/update/PortableFiles.cpp
+        src/update/ApplyUpdate.cpp
         src/core/IrisRegistrySpec.h
     )
     target_include_directories(IrisUninstaller PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
     )
     target_link_libraries(IrisUninstaller PRIVATE
+        version
         bcrypt
         comctl32
         dwmapi

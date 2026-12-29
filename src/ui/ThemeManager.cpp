@@ -54,7 +54,10 @@ void ThemeManager::applyTheme(ThemeMode mode) {
     QFile file(qssPath);
     if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         if (auto* app = qobject_cast<QApplication*>(QCoreApplication::instance())) {
-            app->setStyleSheet(QString::fromUtf8(file.readAll()));
+            QByteArray style = file.readAll();
+            QFile controls(QStringLiteral(":/styles/controls.qss"));
+            if (controls.open(QIODevice::ReadOnly)) style += '\n' + controls.readAll();
+            app->setStyleSheet(QString::fromUtf8(style));
         }
     }
 

@@ -7,7 +7,10 @@
 #include "ui/FilmstripWidget.h"
 #include "ui/MainWindow.h"
 #include "ui/PlaylistPanel.h"
+#include "ui/SettingsDialog.h"
 #include "ui/ThemeManager.h"
+#include "ui/UpdateDialog.h"
+#include "update/UpdatePackage.h"
 #include "ui/WarmHostManager.h"
 
 #include <QAction>
@@ -15,12 +18,20 @@
 #include <QDialog>
 #include <QFile>
 #include <QFileDialog>
+#include <QFontDatabase>
+#include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
+#include <QSplitter>
+#include <QToolBar>
+#include <QToolButton>
 #include <QListView>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSlider>
 #include <QStackedWidget>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -82,6 +93,10 @@ class MainWindowTest : public QObject {
         const auto path = dir.filePath(name);
         return image.save(path) ? path : QString();
     }
+    static void saveLayout(QWidget& widget, const QString& name) {
+        const auto dir = qEnvironmentVariable("IRIS_LAYOUT_SNAPSHOTS");
+        if (!dir.isEmpty()) QVERIFY(widget.grab().save(QDir(dir).filePath(name + ".png")));
+    }
     static QByteArray read(const QString& path) {
         QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) return {};
@@ -106,6 +121,38 @@ class MainWindowTest : public QObject {
     }
 
 private slots:
+    void fullColorTracksCurrentImageAndAdjustments() {
+        ImageCache cache;
+        ImageViewportWidget view(RenderEngineMode::CpuSoftware);
+        view.setSharedCache(&cache);
+        QImage first(3840, 2160, QImage::Format_RGB32);
+        first.fill(Qt::darkCyan);
+        view.setImage(first);
+        ColorAdjustments a, b;
+        a.invert = true;
+        b.brightness = 0.3f;
+        view.setColorAdjustments(a);
+        QVERIFY(view.adjustedImage(first, a).isNull());
+        QVERIFY(cache.currentBytesUsed() > 0);
+        QTest::qWait(123);
+        view.setColorAdjustments(b);
+        QVERIFY(view.adjustedImage(first, a).isNull());
+        QVERIFY(view.adjustedImage(first, b).isNull());
+        QTRY_VERIFY_WITH_TIMEOUT(!view.adjustedImage(first, b).isNull(), 6000);
+        QCOMPARE(view.adjustedImage(first, b), ImageProcessor::applyColorAdjustments(first, b));
+        view.setColorAdjustments(a);
+        QTest::qWait(123);
+        QImage other(101, 79, QImage::Format_RGB32);
+        other.fill(Qt::blue);
+        view.setImage(other);
+        QTest::qWait(140);
+        QVERIFY(view.adjustedImage(first, a).isNull());
+        QCOMPARE(view.adjustedImage(other, a), ImageProcessor::applyColorAdjustments(other, a));
+        view.setColorAdjustments({});
+        QVERIFY(view.adjustedImage(other, a).isNull());
+        QCOMPARE(cache.currentBytesUsed(), 0);
+    }
+
     void initTestCase() {
         QVERIFY(config.isValid());
         auto& cfg = AppConfig::instance();
@@ -114,9 +161,331 @@ private slots:
         cfg.setConfirmBeforeOverwrite(false);
         cfg.setMultiWindowOnOpen(false);
         cfg.setKeepResidentInBackground(false);
+        if (QApplication::platformName() == "offscreen") {
+            const auto fonts = qEnvironmentVariable("SystemRoot") + "/Fonts/";
+            const int id = QFontDatabase::addApplicationFont(fonts + "msyh.ttc");
+            const auto families = QFontDatabase::applicationFontFamilies(id);
+            if (!families.isEmpty()) QApplication::setFont(QFont(families.first(), 9));
+            QFontDatabase::addApplicationFont(fonts + "consola.ttf");
+        }
         ThemeManager::instance().applyTheme(ThemeMode::Light);
         QApplication::setQuitOnLastWindowClosed(false);
         QCoreApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    }
+
+    void settingsLayoutAndCacheUsage() {
+        ImageCache cache;
+        EditDocument doc;
+        doc.setSharedCache(&cache);
+        QImage frame(800, 600, QImage::Format_RGB32);
+        frame.fill(Qt::white);
+        doc.load(frame, "test.png");
+        doc.applyRotate90(true);
+        const auto bytes = cache.currentBytesUsed();
+        QVERIFY(bytes > 0);
+        SettingsDialog settings("CPU (QPainter)", cache);
+        settings.resize(550, 520);
+        settings.show();
+        auto* tabs = settings.findChild<QTabWidget*>();
+        QVERIFY(tabs);
+        for (int i = 0; i < tabs->count(); ++i) {
+            tabs->setCurrentIndex(i);
+            QCoreApplication::processEvents();
+            saveLayout(settings, QStringLiteral("settings-%1").arg(i));
+            for (auto* button : settings.findChildren<QPushButton*>()) {
+                if (button->isVisible()) {
+                    QVERIFY(settings.rect().contains(QRect(button->mapTo(&settings, QPoint()), button->size())));
+                    QVERIFY(button->width() >= button->fontMetrics().horizontalAdvance(button->text()));
+                }
+            }
+        }
+        tabs->setCurrentIndex(1);
+        auto* usage = settings.findChild<QLabel*>("cacheUsage");
+        QVERIFY(usage);
+        QSignalSpy cleared(&settings, &SettingsDialog::cacheCleared);
+        for (auto* b : settings.findChildren<QPushButton*>())
+            if (b->text() == QStringLiteral("清空图像缓存")) b->click();
+        QCOMPARE(cleared.size(), 1);
+        QCOMPARE(cache.currentBytesUsed(), bytes);
+        QCOMPARE(usage->text(), MediaTypes::formatFileSize(bytes));
+        QVERIFY(doc.undoStack()->canUndo());
+        settings.reject();
+    }
+
+    void physicalPixelsPreviewAndLockedNavigation() {
+        ImageViewportWidget view(RenderEngineMode::CpuSoftware);
+        view.resize(427, 309);
+        view.show();
+        QCoreApplication::processEvents();
+        QImage pixels(721, 513, QImage::Format_RGB32);
+        for (int row = 0; row < pixels.height(); ++row) {
+            auto* scan = reinterpret_cast<QRgb*>(pixels.scanLine(row));
+            for (int x = 0; x < pixels.width(); ++x) scan[x] = (x & 1) ? qRgb(255,0,0) : qRgb(0,0,255);
+        }
+        view.setImage(pixels);
+        view.setActualPixels();
+        QCOMPARE(view.displayZoom(), 1.0);
+        QCOMPARE(view.currentZoom() * view.devicePixelRatioF(), 1.0);
+        const auto screen = view.grab().toImage();
+        const int y = screen.height()/2;
+        for (int x = screen.width()/2-20; x < screen.width()/2+20; ++x) {
+            const QColor color = screen.pixelColor(x, y);
+            QVERIFY(color == QColor(Qt::red) || color == QColor(Qt::blue));
+            QVERIFY(color != screen.pixelColor(x+1, y));
+        }
+        view.showSource(pixels.scaled(360, 256), pixels.size(), false);
+        view.setActualPixels();
+        const double width = view.currentZoom() * 360;
+        view.showSource(pixels, pixels.size(), true);
+        QCOMPARE(view.displayZoom(), 1.0);
+        QVERIFY(qAbs(width - view.currentZoom()*pixels.width()) < 0.001);
+
+        QTemporaryDir dir;
+        const auto a = photo(dir, "a.png", Qt::blue, QSize(910, 540));
+        const auto b = photo(dir, "b.png", Qt::green, QSize(1820, 1620));
+        MainWindow w(RenderEngineMode::CpuSoftware, {});
+        w.openInitialTarget(a);
+        waitForImage(w, a);
+        QTRY_COMPARE(w.m_files.rowCount(), 2);
+        auto* controller = w.m_imageViewport->findChild<CanvasInteraction*>();
+        QVERIFY(controller);
+        controller->state().panOffset = {45.5, -27};
+        controller->state().fitMode = FitMode::Custom;
+        controller->state().zoom = 1.5;
+        QTest::keyClick(&w, Qt::Key_V);
+        w.navigateBy(1);
+        waitForImage(w, b);
+        QCOMPARE(controller->state().panOffset, QPointF(91, -81));
+        QCOMPARE(controller->state().zoom, 1.5);
+        QTest::keyClick(&w, Qt::Key_V);
+        w.navigateBy(-1);
+        waitForImage(w, a);
+        QCOMPARE(controller->state().fitMode, FitMode::FitToWindow);
+        QCOMPARE(controller->state().panOffset, QPointF());
+    }
+
+    void adaptiveLayoutAndStatus() {
+        QTemporaryDir dir;
+        const auto path = photo(dir, QString(85, 'a') + QStringLiteral("_原始照片.png"), Qt::darkCyan, {1200, 750});
+        photo(dir, "b.png", Qt::blue);
+        MainWindow w(RenderEngineMode::CpuSoftware, {});
+        w.show();
+        w.openInitialTarget(path);
+        waitForImage(w, path);
+        QTRY_COMPARE(w.m_files.rowCount(), 2);
+        QVERIFY(!w.m_mediaView);
+        QCOMPARE(w.m_statusFile->text(), QFileInfo(path).fileName());
+        QVERIFY(w.m_statusInfo->text().contains(QStringLiteral("1200 × 750")));
+        QVERIFY(!w.m_statusZoom->toolTip().isEmpty());
+        for (const int width : {1220, 1100, 940, 850, 730, 650, 560, 500, 470, 430, 400}) {
+            w.resize(width, 500);
+            QCoreApplication::processEvents();
+            saveLayout(w, QStringLiteral("viewer-%1").arg(width));
+            QCOMPARE(w.width(), width);
+            QVERIFY(w.m_statusFile->width() > 0);
+            QCOMPARE(w.m_statusPixel->isVisible(), width >= 890);
+            for (auto* button : w.m_topBar->findChildren<QToolButton*>()) {
+                if (button->objectName() == "qt_toolbar_ext_button") {
+                    QVERIFY2(!button->isVisible(), qPrintable(QString::number(width)));
+                }
+                if (button->isVisible()) QVERIFY(w.m_topBar->rect().contains(button->geometry()));
+            }
+        }
+        w.resize(1090, 700);
+        w.setSideDrawer(MainWindow::SideDrawerMode::Editor);
+        QCoreApplication::processEvents();
+        QVERIFY(w.m_statusInfo->text().contains(QStringLiteral("原图就绪")));
+        const auto fileRect = w.m_statusFile->geometry();
+        emit w.m_imageViewport->hoverPixelChanged({999, 499}, QColor(255, 180, 128), true);
+        QCoreApplication::processEvents();
+        QCOMPARE(w.m_statusFile->geometry(), fileRect);
+        QVERIFY(w.m_splitter->handle(1)->isVisible());
+        w.m_splitter->setSizes({650, 410});
+        QCoreApplication::processEvents();
+        QVERIFY(w.m_sideDrawer->width() >= 400);
+        saveLayout(w, "editor-light");
+        ThemeManager::instance().applyTheme(ThemeMode::Dark);
+        w.resize(665, 448);
+        QCoreApplication::processEvents();
+        saveLayout(w, "editor-dark");
+        QVERIFY(w.m_mainStack->width() >= 180);
+        QVERIFY(w.m_sideDrawer->width() >= 300);
+        QTest::keyClick(&w, Qt::Key_Escape);
+        QVERIFY(!w.m_sideDrawer->isVisible());
+        ThemeManager::instance().applyTheme(ThemeMode::Light);
+    }
+
+    void videoOverlayAndClickHandling() {
+        auto* backend = new FakeMediaBackend;
+        MediaPlayerView player(nullptr, backend);
+        player.openMedia(config.filePath("overlay.mp4"), MediaKind::Video, 42000);
+        player.show();
+        backend->seek(42000);
+        player.m_seekSlider->setFocus();
+        QTest::keyClick(player.m_seekSlider, Qt::Key_Right);
+        QCOMPARE(backend->positionMs(), 47000);
+        QTest::keyClick(player.m_seekSlider, Qt::Key_Left);
+        QCOMPARE(backend->positionMs(), 42000);
+        QTest::keyClick(player.m_seekSlider, Qt::Key_PageDown);
+        QCOMPARE(backend->positionMs(), 32000);
+        for (int width : {1080, 820, 740, 595, 510, 395, 300, 205, 180}) {
+            player.resize(width, 380);
+            QCoreApplication::processEvents();
+            saveLayout(player, QStringLiteral("video-%1").arg(width));
+            QCOMPARE(player.width(), width);
+            for (auto* control : player.m_controlsBar->findChildren<QPushButton*>()) {
+                if (control->isVisible()) QVERIFY(player.m_controlsBar->rect().contains(control->geometry()));
+            }
+        }
+        player.resize(960, 540);
+        QSignalSpy fullscreen(&player, &MediaPlayerView::fullscreenToggleRequested);
+        QTest::mouseClick(backend->video, Qt::LeftButton);
+        QTest::mouseDClick(backend->video, Qt::LeftButton);
+        QCOMPARE(fullscreen.count(), 1);
+        QVERIFY(!player.m_videoClick.isActive());
+        QCOMPARE(backend->state, PlaybackState::Playing);
+        player.setFullscreenMode(true);
+        backend->video->setFocus();
+        QCoreApplication::processEvents();
+        const auto fullVideo = backend->video->size();
+        QCOMPARE(fullVideo, player.size());
+        QVERIFY(player.m_controlsBar->isVisible());
+        player.m_controlsBar->setAttribute(Qt::WA_UnderMouse, false);
+        player.hideFullscreenControlsIfIdle();
+        QCoreApplication::processEvents();
+        QVERIFY(!player.m_controlsBar->isVisible());
+        QCOMPARE(backend->video->size(), fullVideo);
+        QTest::mouseMove(backend->video, QPoint(35, 35));
+        QTRY_VERIFY(player.m_controlsBar->isVisible());
+        QCOMPARE(backend->video->size(), fullVideo);
+        QTest::mouseClick(backend->video, Qt::LeftButton);
+        QTRY_COMPARE(backend->state, PlaybackState::Paused);
+        player.setFullscreenMode(false);
+        QCoreApplication::processEvents();
+        QVERIFY(backend->video->height() < fullVideo.height());
+        player.openMedia(config.filePath("test.mp3"), MediaKind::Audio, 0);
+        QVERIFY(player.m_btnShot->isHidden());
+    }
+
+    void snapshotBackUsesExactTimestamp() {
+        QTemporaryDir dir;
+        QFile clip(dir.filePath("resume.mp4"));
+        QVERIFY(clip.open(QIODevice::WriteOnly));
+        clip.close();
+        MainWindow w(RenderEngineMode::CpuSoftware, {});
+        auto* backend = new FakeMediaBackend;
+        auto* player = w.ensureMediaPlayerCreated(backend);
+        w.show();
+        w.openInitialTarget(clip.fileName());
+        QTRY_COMPARE(backend->path, clip.fileName());
+        QVERIFY(!w.m_actZoomIn->isVisible() && !w.m_actFullscreen->isVisible() && !w.m_actNext->isVisible());
+        saveLayout(w, "playback");
+        // Below the normal history threshold, so falling back to history would lose this point.
+        backend->seek(1287);
+        QImage frame(500, 300, QImage::Format_RGB32);
+        frame.fill(Qt::darkCyan);
+        emit player->screenshotToEditorRequested(frame, "snapshot");
+        QVERIFY(w.m_actReturnVideo->isVisible());
+        answer();
+        w.m_actReturnVideo->trigger();
+        QVERIFY(w.m_isVideoSnapshotDraft && w.m_editDoc.isDirty());
+        answer(QStringLiteral("放弃修改"));
+        w.m_actReturnVideo->trigger();
+        QCOMPARE(w.m_currentKind, MediaKind::Video);
+        QCOMPARE(backend->path, clip.fileName());
+        QCOMPARE(backend->resumeAt, 1287);
+        QVERIFY(!w.m_actReturnVideo->isVisible());
+    }
+
+    void updateOffersFullArchiveOnlyOnFailure() {
+        QTemporaryDir dir;
+        QFile manifest(dir.filePath("iris-payload.sha256"));
+        QVERIFY(manifest.open(QIODevice::WriteOnly));
+        manifest.close();
+        ReleaseInfo info;
+        info.full = {"https://example.invalid/full.zip", QByteArray(32, 'a'), 20000};
+        info.patch = {"https://example.invalid/patch.zip", QByteArray(32, 'b'), 2500};
+        UpdateDialog dialog(info);
+        QString error;
+        for (bool canceled : {true, false}) {
+            dialog.m_package = UpdatePackage::create(dir.path(), error);
+            QVERIFY(dialog.m_package);
+            const auto folder = QFileInfo(dialog.m_package->archivePath()).absolutePath();
+            dialog.setBusy(true, {});
+            emit dialog.m_downloader.downloadFinished(false, {}, "test", canceled);
+            QVERIFY(!QDir(folder).exists());
+            QVERIFY(!dialog.m_downloader.isDownloading());
+            QVERIFY(dialog.m_btnInstall->isEnabled());
+            QCOMPARE(dialog.m_usePatch, canceled);
+            QCOMPARE(dialog.m_btnInstall->text(), canceled ? QStringLiteral("下载并更新") : QStringLiteral("改用完整包"));
+        }
+    }
+
+    void updateUsesTrustedActionsAndKeepsDrafts() {
+        ReleaseInfo info;
+        info.tagName = "v1.2.1";
+        info.version = "1.2.1";
+        info.assetName = "Iris_Portable_v1.2.1_win64.zip";
+        info.assetDownloadUrl = "https://example.invalid/full.zip";
+        info.assetSizeBytes = 26121540;
+        info.releaseNotes = QStringLiteral("优化快速切图时的响应。\n改进全屏控制栏的键盘操作。");
+        UpdateDialog downloadOnly(info);
+        downloadOnly.show();
+        const auto installButton = [](QWidget& dialog) -> QPushButton* {
+            for (auto* b : dialog.findChildren<QPushButton*>())
+                if (b->text().contains(QStringLiteral("下载并更新"))) return b;
+            return nullptr;
+        };
+        QVERIFY(installButton(downloadOnly) && installButton(downloadOnly)->isHidden());
+        downloadOnly.close();
+        info.full = {info.assetDownloadUrl, QByteArray(32, 'a'), info.assetSizeBytes};
+        info.patch = {"https://example.invalid/patch.zip", QByteArray(32, 'b'), 790000};
+        UpdateDialog install(info);
+        install.show();
+        QCoreApplication::processEvents();
+        QVERIFY(installButton(install) && installButton(install)->isVisible());
+        saveLayout(install, "update");
+        install.close();
+
+        QTemporaryDir dir;
+        const auto a = photo(dir, "first.png", Qt::red);
+        const auto b = photo(dir, "next.png", Qt::blue);
+        QFile manifest(dir.filePath("iris-payload.sha256"));
+        QVERIFY(manifest.open(QIODevice::WriteOnly));
+        manifest.close();
+        QString error;
+        auto pending = UpdatePackage::create(dir.path(), error);
+        QVERIFY(pending);
+        const auto stage = QFileInfo(pending->archivePath()).absolutePath();
+        WarmHostManager host;
+        auto* left = host.openTargetWindow(a, RenderEngineMode::CpuSoftware, 0, {}, false);
+        auto* right = host.openTargetWindow(b, RenderEngineMode::CpuSoftware, 0, {}, false);
+        waitForImage(*left, a);
+        waitForImage(*right, b);
+        for (auto* w : {left, right}) w->m_editDoc.applyRotate90(true);
+        QTimer::singleShot(0, qApp, [] {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            QVERIFY(box);
+            for (auto* button : box->buttons()) {
+                if (button->text() == QStringLiteral("放弃修改")) {
+                    answer();
+                    button->click();
+                    return;
+                }
+            }
+            box->reject();
+            QFAIL("Missing discard button");
+        });
+        host.restartToUpdate(pending);
+        pending.reset();
+        QVERIFY(!QFileInfo::exists(stage));
+        for (auto* w : {left, right}) {
+            QVERIFY(w->isVisible() && w->m_editDoc.isDirty());
+            QVERIFY(!w->m_updateCloseApproved);
+            w->m_editDoc.markSavedClean();
+            w->close();
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     }
 
     void sharedCacheDoesNotCrossWindows() {
@@ -378,15 +747,33 @@ private slots:
         w.openInitialTarget(first);
         waitForImage(w, first);
         QTRY_COMPARE(w.m_files.rowCount(), 3);
+        w.show();
+        auto* strip = w.ensureFilmstripCreated();
+        strip->show();
         auto* panel = w.ensurePlaylistPanelCreated();
         panel->findChild<QLineEdit*>()->setText(QStringLiteral("keep"));
+        QCOMPARE(strip->m_list->model()->rowCount(), 2);
+        QCOMPARE(strip->sourceRow(1), 2);
+        QCOMPARE(strip->visibleRow(1), -1);
+        QVERIFY(w.m_statusInfo->text().contains(QStringLiteral("筛选")));
         QCOMPARE(panel->filter().rowCount(), 2);
         w.navigateBy(1);
         waitForImage(w, last);
         QCOMPARE(w.m_currentIndex, 2);
+        QCOMPARE(strip->m_list->currentIndex().row(), 1);
         w.navigateBy(1);
         waitForImage(w, first);
         QCOMPARE(w.m_currentIndex, 0);
+        strip->m_list->setCurrentIndex(strip->m_list->model()->index(1, 0));
+        QTest::keyClick(strip->m_list, Qt::Key_Return);
+        waitForImage(w, last);
+        panel->findChild<QLineEdit*>()->clear();
+        QCOMPARE(strip->m_list->model()->rowCount(), 3);
+        QCOMPARE(strip->m_list->currentIndex().row(), 2);
+        panel->findChild<QLineEdit*>()->setText(QStringLiteral("missing"));
+        QCOMPARE(strip->m_list->model()->rowCount(), 0);
+        w.navigateBy(1);
+        QCOMPARE(w.m_currentIndex, 2);
     }
 
     void boundedFilmstrip() {
@@ -518,12 +905,13 @@ private slots:
             MediaPlayerView player(nullptr, backend);
             player.setLoopMode(LoopMode::PlayOnce);
             player.openMedia(path, MediaKind::Video);
+            QTRY_COMPARE(backend->path, path);
             backend->seek(45000);
             if (scenario == 3) emit backend->mediaEnded();
             if (scenario == 1 || scenario == 2 || scenario == 4) player.releaseCurrentMedia();
             if (scenario == 2 || scenario == 4) {
                 player.openMedia(path, MediaKind::Video);
-                QCOMPARE(backend->resumeAt, 45000);
+                QTRY_COMPARE(backend->resumeAt, 45000);
                 if (scenario == 4) backend->position = 0;
             }
             player.stopAndSaveProgress();

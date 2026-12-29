@@ -4,12 +4,14 @@
 #include "image/CanvasInteraction.h"
 #include "image/IImageCanvas.h"
 
+#include <QPointer>
 #include <QStackedLayout>
 #include <QWidget>
 
 namespace iris {
 
 class CpuImageCanvas;
+class ImageCache;
 class GpuImageCanvas;
 
 // Facade hosting interchangeable GPU / CPU image rendering strategies seamlessly at runtime
@@ -19,6 +21,8 @@ class ImageViewportWidget : public QWidget {
 public:
     explicit ImageViewportWidget(RenderEngineMode initialMode, QWidget* parent = nullptr);
 
+    void setSharedCache(ImageCache* cache);
+    QImage adjustedImage(const QImage& source, const ColorAdjustments& adj) const;
     void setRenderEngineMode(RenderEngineMode mode);
     void activateGpuOnDemandIfAuto();
     RenderEngineMode renderEngineMode() const { return m_requestedMode; }
@@ -27,7 +31,7 @@ public:
 
     void setImage(const QImage& image, bool resetView = true, bool refitIfSizeChanged = false);
     void resetInteraction() { m_interaction.resetTransientState(); }
-    void upgradeImage(const QImage& image);
+    void showSource(const QImage& image, const QSize& originalSize, bool preserveView);
     void setColorAdjustments(const ColorAdjustments& adj);
     void setPreviewRotation(double degrees);
     double previewRotation() const { return m_interaction.state().previewRotationDeg; }
@@ -47,6 +51,7 @@ public:
     void zoomIn();
     void zoomOut();
     double currentZoom() const { return m_interaction.state().zoom; }
+    double displayZoom() const { return currentZoom() * devicePixelRatioF() / m_previewScale; }
     FitMode currentFitMode() const { return m_interaction.state().fitMode; }
 
 signals:
@@ -61,10 +66,16 @@ signals:
     void doubleClicked();
     void renderBackendChanged(const QString& backendName, bool hardware);
 
+protected:
+    bool event(QEvent* event) override;
+
 private:
+    void assignImage(const QImage& image, bool resetView, bool refitIfSizeChanged);
     void rebuildCanvas(bool useGpu);
 
+    QPointer<ImageCache> m_cache;
     CanvasInteraction m_interaction;
+    double m_previewScale = 1.0;
     QStackedLayout* m_layout = nullptr;
     IImageCanvas* m_activeCanvas = nullptr;
     RenderEngineMode m_requestedMode = RenderEngineMode::AutoGpu;

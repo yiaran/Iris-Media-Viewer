@@ -32,13 +32,36 @@ QString ImageCache::normalizeKey(const QString& path) {
 }
 
 void ImageCache::setMemoryBudgetMB(int mb) {
+    const auto old = m_budgetMB;
     m_budgetMB = std::clamp(mb, 64, 2048);
-    m_thumbs.setMaxCost(std::min(m_budgetMB / 8, 40) * 1024LL * 1024);
+    adjustImageBudget();
+    if (old != m_budgetMB) emit budgetChanged();
+}
+
+qint64 ImageCache::availableFor(const QObject* owner) const {
+    return std::max<qint64>(0, m_budgetMB * 1024LL * 1024 - m_auxBytes + m_aux.value(owner));
+}
+
+void ImageCache::account(QObject* owner, qint64 bytes) {
+    if (!owner || (bytes == 0 && !m_aux.contains(owner))) return;
+    if (!m_aux.contains(owner)) {
+        connect(owner, &QObject::destroyed, this, [this](QObject* object) {
+            m_auxBytes -= m_aux.take(object);
+            adjustImageBudget();
+        });
+    }
+    const auto previous = m_aux.value(owner);
+    if (previous == bytes) return;
+    m_aux.insert(owner, bytes);
+    m_auxBytes += bytes - previous;
     adjustImageBudget();
 }
 
 void ImageCache::adjustImageBudget() {
-    m_images.setMaxCost(m_budgetMB * 1024LL * 1024 - m_thumbs.totalCost());
+    const auto remaining = std::max<qint64>(0, m_budgetMB * 1024LL * 1024 - m_auxBytes);
+    const auto thumbs = std::min<qint64>(remaining, std::min(m_budgetMB / 8, 40) * 1024LL * 1024);
+    if (m_thumbs.maxCost() != thumbs) m_thumbs.setMaxCost(thumbs);
+    m_images.setMaxCost(std::max<qint64>(0, remaining - m_thumbs.totalCost()));
 }
 
 std::optional<LoadedImage> ImageCache::get(const QString& path) {
@@ -78,6 +101,7 @@ void ImageCache::clear() {
     // Visible loads may still deliver their result, but must not refill a cleared LRU.
     for (const auto& job : std::as_const(m_jobs)) job->cacheResult = false;
     prune();
+    emit renderCachesCleared();
 }
 
 void ImageCache::prune() {
@@ -216,7 +240,8 @@ void ImageCache::preloadNeighbors(const QVector<MediaEntry>& entries, int index,
         job->subscribers.removeIf([&](const Subscriber& s) { return s.preload && s.owner == owner; });
     }
     // Keep at most two neighbors in each direction. Never predecode whole animations.
-    if (m_budgetMB <= 128) radius = 1;
+    if (m_images.maxCost() < 8LL * 1024 * 1024) { prune(); return; }
+    if (m_images.maxCost() <= 128LL * 1024 * 1024) radius = 1;
     for (int delta : {dir, dir * 2, -dir, -dir * 2}) {
         int i = index + delta;
         if (std::abs(delta) > radius || i < 0 || i >= entries.size()) continue;

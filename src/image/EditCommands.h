@@ -5,10 +5,48 @@
 #include <QImage>
 #include <QObject>
 #include <QString>
-#include <QUndoCommand>
-#include <QUndoStack>
+#include <QPointer>
+#include <QVector>
 
 namespace iris {
+
+class EditDocument;
+class ImageCache;
+
+// One reversible state per command. A brush stroke normally retains only the
+// changed pixels. Geometric edits swap whole implicitly shared images.
+class ImageHistory {
+public:
+    explicit ImageHistory(EditDocument* doc) : m_doc(doc) {}
+    void undo();
+    void redo();
+    bool canUndo() const { return m_index > 0; }
+    bool canRedo() const { return m_index < m_states.size(); }
+    QString undoText() const { return canUndo() ? m_states.at(m_index-1).label : QString(); }
+    QString redoText() const { return canRedo() ? m_states.at(m_index).label : QString(); }
+    int count() const { return int(m_states.size()); }
+    qint64 bytes() const { return m_bytes; }
+    bool isClean() const { return m_clean == m_index; }
+
+private:
+    friend class EditDocument;
+    struct Step {
+        QImage pixels;
+        QString label;
+        QRect region;
+        QImage::Format format = QImage::Format_Invalid;
+    };
+    void clear();
+    void setClean() { m_clean = m_index; }
+    void push(const QImage& result, const QString& label, bool annotation = false);
+    void exchange(int step, int newIndex);
+    void trim();
+    EditDocument* m_doc;
+    QVector<Step> m_states;
+    qint64 m_bytes = 0;
+    int m_index = 0;
+    int m_clean = 0;
+};
 
 class EditDocument : public QObject {
     Q_OBJECT
@@ -37,13 +75,14 @@ public:
     // Memory-capped undo history (prevents runaway RAM usage on 4K/8K editing)
     void setUndoMemoryBudgetMB(int mb);
     int undoMemoryBudgetMB() const;
-    int currentUndoLimit() const { return m_undoStack.undoLimit(); }
+    int currentUndoLimit() const;
+    void setSharedCache(ImageCache* cache);
 
     void setLiveColor(const ColorAdjustments& adj);
     void commitLiveColor(const QImage& composed = {});
     void resetLiveColor();
 
-    // Command-pattern destructive operations pushed onto QUndoStack
+    // Destructive operations retain only data needed to reverse each step.
     void applyCrop(const QRect& rect);
     void applyRotate90(bool clockwise);
     void applyRotateArbitrary(double angleDegrees);
@@ -53,26 +92,27 @@ public:
 
     void markSavedClean(const QImage& composed = {});
 
-    QUndoStack* undoStack() { return &m_undoStack; }
-    const QUndoStack* undoStack() const { return &m_undoStack; }
+    ImageHistory* undoStack() { return &m_undoStack; }
+    const ImageHistory* undoStack() const { return &m_undoStack; }
 
 signals:
+    void historyChanged();
     void baseImageChanged(const QImage& baseImage);
     void liveColorChanged(const iris::ColorAdjustments& adjustments);
     void dirtyStateChanged(bool dirty);
 
 private:
-    friend class ReplaceImageCommand;
+    friend class ImageHistory;
 
     void setBaseImageInternal(const QImage& img);
     bool ensureLiveColorCommittedBeforeTransform();
-    void updateUndoLimitForImage(const QImage& img);
     void emitDirtyIfChanged();
 
     QString m_sourcePath;
     QImage m_baseImage;
     ColorAdjustments m_liveColor;
-    QUndoStack m_undoStack;
+    ImageHistory m_undoStack;
+    QPointer<ImageCache> m_cache;
     qint64 m_undoBudgetBytes = 256LL * 1024 * 1024;
     bool m_unsavedDraft = false;
     bool m_lastDirty = false;

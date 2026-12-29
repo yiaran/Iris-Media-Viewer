@@ -1,6 +1,10 @@
 #include "image/CpuImageCanvas.h"
 
+#include "image/ImageCache.h"
+
 #include <QCoreApplication>
+#include <QFutureWatcher>
+#include <QtConcurrentRun>
 #include <QKeyEvent>
 #include <QMetaObject>
 #include <QPainter>
@@ -74,15 +78,89 @@ CpuImageCanvas::CpuImageCanvas(CanvasInteraction* interaction, QWidget* parent)
 
     m_fullResDebounce.setSingleShot(true);
     m_fullResDebounce.setInterval(120);
-    connect(&m_fullResDebounce, &QTimer::timeout, this, [this]() {
-        updateAdjustedImages(true);
-        update();
-    });
+    connect(&m_fullResDebounce, &QTimer::timeout, this, &CpuImageCanvas::requestFullColor);
 }
 
 CpuImageCanvas::~CpuImageCanvas() {
+    cancelFullColor();
     m_alive->store(false, std::memory_order_release);
     m_settledGen->fetch_add(1, std::memory_order_relaxed);
+}
+
+void CpuImageCanvas::setSharedCache(ImageCache* cache) {
+    if (m_cache == cache) return;
+    if (m_cache) {
+        m_cache->account(this, 0);
+        disconnect(m_cache, nullptr, this, nullptr);
+    }
+    m_cache = cache;
+    if (cache) {
+        connect(cache, &ImageCache::budgetChanged, this, &CpuImageCanvas::accountCaches);
+        connect(cache, &ImageCache::renderCachesCleared, this, [this] {
+            m_previewBase = {};
+            invalidateRenderCaches();
+        });
+    }
+    accountCaches();
+}
+
+void CpuImageCanvas::accountCaches() {
+    if (!m_cache) return;
+    // Only charge retained copies. The image currently being displayed is not evictable.
+    const qint64 limit = m_cache->availableFor(this);
+    qint64 bytes = 0;
+    for (QImage* image : {&m_settledCache, &m_previewBase, &m_mipHalf, &m_mipQuarter}) {
+        if (image->isNull() || image->cacheKey() == m_interaction->state().image.cacheKey()) continue;
+        if (bytes + image->sizeInBytes() > limit) {
+            *image = {};
+            if (image == &m_settledCache) m_pendingSettledKey = 0;
+        } else bytes += image->sizeInBytes();
+    }
+    m_cache->account(this, bytes);
+}
+
+void CpuImageCanvas::cancelFullColor() {
+    m_fullResDebounce.stop();
+    if (m_colorCancel) *m_colorCancel = true;
+    m_colorCancel.reset();
+}
+
+void CpuImageCanvas::requestFullColor() {
+    const auto& st = m_interaction->state();
+    if (st.image.isNull() || st.colorAdj.isIdentity() || !m_usingDownsampledPreview) return;
+
+    // The color processor parallelises bands on the global pool. Use a separate,
+    // serial dispatcher so two windows cannot occupy that pool waiting for bands.
+    static QThreadPool pool;
+    static const bool initialized = [] {
+        pool.setMaxThreadCount(1);
+        pool.setThreadPriority(QThread::LowPriority);
+        pool.setExpiryTimeout(2500);
+        return true;
+    }();
+    Q_UNUSED(initialized);
+
+    const auto cancel = m_colorCancel = std::make_shared<std::atomic_bool>(false);
+    const auto adj = st.colorAdj;
+    const qint64 key = st.image.cacheKey();
+    auto* job = new QFutureWatcher<QImage>(this);
+    connect(job, &QFutureWatcher<QImage>::finished, this, [this, job, cancel, key, adj] {
+        job->deleteLater();
+        const auto& current = m_interaction->state();
+        if (*cancel || cancel != m_colorCancel || current.image.cacheKey() != key ||
+            current.colorAdj != adj) return;
+        m_colorCancel.reset();
+        const auto result = job->result();
+        if (result.isNull()) return;
+        m_adjustedFull = result;
+        m_adjustedPreview = {};
+        m_usingDownsampledPreview = false;
+        invalidateRenderCaches();
+        update();
+    });
+    job->setFuture(QtConcurrent::run(&pool, [image = st.image, adj, cancel] {
+        return ImageProcessor::applyColorAdjustments(image, adj, cancel.get());
+    }));
 }
 
 void CpuImageCanvas::invalidateRenderCaches() {
@@ -95,6 +173,7 @@ void CpuImageCanvas::invalidateRenderCaches() {
     m_settledCache = QImage();
     m_pendingSettledKey = 0;
     m_pendingSettledSize = QSize();
+    accountCaches();
 }
 
 const QImage* CpuImageCanvas::selectMipSource(const QImage* base, int physDstW, int physDstH) {
@@ -117,10 +196,12 @@ const QImage* CpuImageCanvas::selectMipSource(const QImage* base, int physDstW, 
     if (physDstW <= srcW / 2 && physDstH <= srcH / 2) {
         if (m_mipHalf.isNull()) {
             m_mipHalf = downsampleHalfBox(*base);
+            accountCaches();
         }
         if (std::max(srcW, srcH) > 2400 && physDstW <= srcW / 4 && physDstH <= srcH / 4) {
             if (m_mipQuarter.isNull()) {
                 m_mipQuarter = downsampleHalfBox(m_mipHalf);
+                accountCaches();
             }
             if (!m_mipQuarter.isNull()) {
                 return &m_mipQuarter;
@@ -175,7 +256,8 @@ void CpuImageCanvas::scheduleAsyncSettledCache(const QImage& src, const QSize& t
                         self->m_settledSourceKey = srcKey;
                         self->m_settledPhysSize = targetPhys;
                         self->m_settledCache = crisp;
-                        self->update();
+                        self->accountCaches();
+                        if (!self->m_settledCache.isNull()) self->update();
                     }
                 },
                 Qt::QueuedConnection);
@@ -197,7 +279,7 @@ void CpuImageCanvas::rebuildPreviewBase() {
     }
 }
 
-void CpuImageCanvas::updateAdjustedImages(bool fullResolution) {
+void CpuImageCanvas::updateAdjustedImages() {
     const auto& st = m_interaction->state();
     if (st.image.isNull() || st.colorAdj.isIdentity()) {
         m_adjustedPreview = QImage();
@@ -207,7 +289,7 @@ void CpuImageCanvas::updateAdjustedImages(bool fullResolution) {
         return;
     }
 
-    if (fullResolution || std::max(st.image.width(), st.image.height()) <= kLivePreviewMaxDim) {
+    if (std::max(st.image.width(), st.image.height()) <= kLivePreviewMaxDim) {
         m_adjustedFull = ImageProcessor::applyColorAdjustments(st.image, st.colorAdj);
         m_adjustedPreview = QImage();
         m_usingDownsampledPreview = false;
@@ -215,6 +297,7 @@ void CpuImageCanvas::updateAdjustedImages(bool fullResolution) {
         if (m_previewBase.isNull()) {
             rebuildPreviewBase();
         }
+        m_adjustedFull = {};
         m_adjustedPreview = ImageProcessor::applyColorAdjustments(m_previewBase, st.colorAdj);
         m_usingDownsampledPreview = true;
     }
@@ -230,32 +313,14 @@ void CpuImageCanvas::onImageUpdated() {
         if (m_frameClock.isValid() && m_frameClock.elapsed() < 40) m_settleDelay.start();
         m_frameClock.start();
     } else m_frameClock.invalidate();
-    m_fullResDebounce.stop();
-    m_previewBase = QImage(); // Lazy: only built if user actually drags a color slider!
-    invalidateRenderCaches();
-    if (!m_interaction->state().colorAdj.isIdentity()) {
-        updateAdjustedImages(true);
-    } else {
-        m_adjustedPreview = QImage();
-        m_adjustedFull = QImage();
-        m_usingDownsampledPreview = false;
-    }
-    update();
+    m_previewBase = {};
+    onColorAdjustmentsUpdated();
 }
 
 void CpuImageCanvas::onColorAdjustmentsUpdated() {
-    const auto& st = m_interaction->state();
-    if (st.colorAdj.isIdentity()) {
-        m_fullResDebounce.stop();
-        m_adjustedPreview = QImage();
-        m_adjustedFull = QImage();
-        m_usingDownsampledPreview = false;
-        invalidateRenderCaches();
-        update();
-        return;
-    }
-
-    updateAdjustedImages(false);
+    cancelFullColor();
+    if (m_interaction->state().colorAdj.isIdentity()) m_previewBase = {};
+    updateAdjustedImages();
     if (m_usingDownsampledPreview) {
         m_fullResDebounce.start();
     }
@@ -326,6 +391,9 @@ void CpuImageCanvas::paintEvent(QPaintEvent* event) {
         if (!interacting && settledHit) {
             drawImg = &m_settledCache;
             useSmooth = false;
+        } else if (!interacting && m_cache && qint64(physDstW) * physDstH * 4 > m_cache->availableFor(this)) {
+            // No room for a retained copy. Keep interpolation on the visible region.
+            useSmooth = true;
         } else if (!interacting && physDstW <= kMaxSettledCacheDim && physDstH <= kMaxSettledCacheDim &&
                    physDstW >= 16 && physDstH >= 16) {
             const qint64 pixels = static_cast<qint64>(baseImg->width()) * static_cast<qint64>(baseImg->height());
@@ -339,6 +407,7 @@ void CpuImageCanvas::paintEvent(QPaintEvent* event) {
                 m_settledCache = mipSrc->scaled(targetPhys, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
                 m_settledSourceKey = baseImg->cacheKey();
                 m_settledPhysSize = targetPhys;
+                accountCaches();
                 if (!m_settledCache.isNull()) {
                     drawImg = &m_settledCache;
                     useSmooth = false;

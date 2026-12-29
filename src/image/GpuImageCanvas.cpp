@@ -138,6 +138,8 @@ void GpuImageCanvas::cleanupGL() {
         glDeleteTextures(1, &m_textureId);
     }
     m_textureId = 0;
+    m_textureSize = {};
+    m_mipsValid = false;
     if (m_vbo.isCreated()) {
         m_vbo.destroy();
     }
@@ -232,6 +234,8 @@ void GpuImageCanvas::initializeGL() {
     if (m_textureId != 0) {
         glDeleteTextures(1, &m_textureId);
         m_textureId = 0;
+        m_textureSize = {};
+        m_mipsValid = false;
     }
     glGenTextures(1, &m_textureId);
     m_glReady = true;
@@ -256,24 +260,34 @@ void GpuImageCanvas::uploadTextureIfNeeded() {
         upload = upload.scaled(m_maxTextureSize, m_maxTextureSize,
                                Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
+    GLenum layout = GL_RGBA;
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+    // Desktop GL can read Qt's native BGRA bytes without a full-image swizzle.
+    if (!context()->isOpenGLES() && (upload.format() == QImage::Format_RGB32 ||
+            upload.format() == QImage::Format_ARGB32_Premultiplied)) {
+        layout = 0x80E1; // GL_BGRA, absent from some OpenGL ES headers
+    } else
+#endif
     if (upload.format() != QImage::Format_RGBA8888_Premultiplied) {
         upload = upload.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     }
+    if (upload.isNull()) return;
+    if (upload.bytesPerLine() != upload.width() * 4) upload = upload.copy();
+    if (upload.isNull()) return;
 
     glBindTexture(GL_TEXTURE_2D, m_textureId);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D,
-                 0,
-                 GL_RGBA,
-                 upload.width(),
-                 upload.height(),
-                 0,
-                 GL_RGBA,
-                 GL_UNSIGNED_BYTE,
-                 upload.constBits());
-    glGenerateMipmap(GL_TEXTURE_2D);
+    if (m_textureSize == upload.size()) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, upload.width(), upload.height(),
+                        layout, GL_UNSIGNED_BYTE, upload.constBits());
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, upload.width(), upload.height(), 0,
+                     layout, GL_UNSIGNED_BYTE, upload.constBits());
+        m_textureSize = upload.size();
+    }
+    m_mipsValid = false;
     glBindTexture(GL_TEXTURE_2D, 0);
     m_hasTexture = true;
 }
@@ -285,6 +299,8 @@ void GpuImageCanvas::onImageUpdated() {
         makeCurrent();
         glDeleteTextures(1, &m_textureId);
         m_textureId = 0;
+        m_textureSize = {};
+        m_mipsValid = false;
         m_hasTexture = false;
         doneCurrent();
     }
@@ -360,7 +376,14 @@ void GpuImageCanvas::paintGL() {
 
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, m_textureId);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            const bool downscale = dstRect.width() * dpr < m_textureSize.width() ||
+                                   dstRect.height() * dpr < m_textureSize.height();
+            if (downscale && !m_mipsValid) {
+                glGenerateMipmap(GL_TEXTURE_2D);
+                m_mipsValid = true;
+            }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                            downscale ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
                             (st.zoom >= 4.0 && !hasRot) ? GL_NEAREST : GL_LINEAR);
 

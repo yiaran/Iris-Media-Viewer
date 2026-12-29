@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.24)
+project(IrisUpgrade LANGUAGES CXX RC)
+# The legacy build lacked an installer. This optional package has no Qt
+# dependency, and none of its resources are part of the normal viewer.
+file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.." ROOT)
+file(REAL_PATH "${IRIS_PAYLOAD_DIR}" PACKAGE)
+foreach(component IN ITEMS Iris.exe IrisHost.exe Uninstall.exe iris-payload.sha256)
+    if(NOT EXISTS "${PACKAGE}/${component}")
+        message(FATAL_ERROR "Missing release component: ${component}")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PACKAGE}/${component}")
+endforeach()
+file(SHA256 "${PACKAGE}/iris-payload.sha256" MANIFEST_DIGEST)
+configure_file(payload.rc.in payload.rc @ONLY)
+add_executable(IrisUpgrade WIN32 main.cpp Bridge.cpp "${CMAKE_CURRENT_BINARY_DIR}/payload.rc"
+               "${ROOT}/src/update/PortableFiles.cpp" "${ROOT}/src/update/ApplyUpdate.cpp")
+target_include_directories(IrisUpgrade PRIVATE "${ROOT}/src")
+target_compile_features(IrisUpgrade PRIVATE cxx_std_20)
+target_compile_definitions(IrisUpgrade PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
+target_compile_options(IrisUpgrade PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+target_link_libraries(IrisUpgrade PRIVATE version bcrypt shell32 ole32 uuid)
+set_target_properties(IrisUpgrade PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

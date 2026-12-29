@@ -3,7 +3,9 @@
 #include "core/FileOperations.h"
 #include "media/QtMediaBackend.h"
 
+#include <QApplication>
 #include <QComboBox>
+#include <QMenu>
 #include <QEvent>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -33,7 +35,7 @@ public:
         : QSlider(orientation, parent)
         , m_showTimeTooltip(showTimeTooltip) {
         setMouseTracking(showTimeTooltip);
-        setFocusPolicy(Qt::NoFocus);
+        setFocusPolicy(Qt::TabFocus);
     }
 
 protected:
@@ -122,8 +124,10 @@ MediaPlayerView::MediaPlayerView(QWidget* parent, IMediaBackend* backend)
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
     root->setSpacing(0);
+    root->setSizeConstraint(QLayout::SetNoConstraint);
 
     m_stage = new QStackedWidget(this);
+    m_stage->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     QWidget* videoW = m_backend->videoWidget();
     videoW->setParent(m_stage);
     videoW->setMouseTracking(true);
@@ -139,6 +143,10 @@ MediaPlayerView::MediaPlayerView(QWidget* parent, IMediaBackend* backend)
     m_controlsBar->setMouseTracking(true);
     m_controlsBar->installEventFilter(this);
     root->addWidget(m_controlsBar, 0);
+
+    m_videoClick.setSingleShot(true);
+    m_videoClick.setTimerType(Qt::PreciseTimer);
+    connect(&m_videoClick, &QTimer::timeout, this, &MediaPlayerView::togglePlayPause);
 
     // Fullscreen immersive controls & cursor auto-hide timer
     m_fsHideTimer.setSingleShot(true);
@@ -185,8 +193,8 @@ MediaPlayerView::MediaPlayerView(QWidget* parent, IMediaBackend* backend)
             if (m_currentKind == MediaKind::Audio) emit playbackReady();
         }
         m_btnPlayPause->setText(st == PlaybackState::Playing ? QStringLiteral("暂停") : QStringLiteral("播放"));
-        if (st == PlaybackState::Paused) {
-            persistCurrentProgress();
+        if (st != PlaybackState::Playing) {
+            if (st == PlaybackState::Paused) persistCurrentProgress();
             revealFullscreenControls();
         } else if (st == PlaybackState::Playing && m_isFullscreen && m_currentKind == MediaKind::Video) {
             m_fsHideTimer.start();
@@ -263,10 +271,13 @@ void MediaPlayerView::setupAudioCard() {
 
 void MediaPlayerView::setupControls() {
     m_controlsBar = new QWidget(this);
+    m_controlsBar->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_controlsBar->setProperty("bottomPanel", true);
+    m_controlsBar->setProperty("mediaControls", true);
+    m_controlsBar->setAttribute(Qt::WA_StyledBackground);
 
     auto* vlay = new QVBoxLayout(m_controlsBar);
-    vlay->setContentsMargins(14, 8, 14, 10);
+    vlay->setContentsMargins(10, 5, 10, 7);
     vlay->setSpacing(6);
 
     // Row 1: Seek bar + time display
@@ -275,6 +286,11 @@ void MediaPlayerView::setupControls() {
 
     m_seekSlider = new SeekPreviewSlider(Qt::Horizontal, true, m_controlsBar);
     m_seekSlider->setRange(0, 0);
+    m_seekSlider->setSingleStep(5000);
+    m_seekSlider->setPageStep(10000);
+    connect(m_seekSlider, &QSlider::actionTriggered, this, [this](int) {
+        if (!m_userSeeking) m_backend->seek(m_seekSlider->sliderPosition());
+    });
     connect(m_seekSlider, &QSlider::sliderPressed, this, [this]() { m_userSeeking = true; });
     connect(m_seekSlider, &QSlider::sliderReleased, this, [this]() {
         m_userSeeking = false;
@@ -298,25 +314,25 @@ void MediaPlayerView::setupControls() {
     seekRow->addWidget(m_timeLabel);
     vlay->addLayout(seekRow);
 
-    // Row 2: Transport controls (Qt::NoFocus so clicking buttons never swallows Space/Arrow shortcuts!)
+    // Mouse clicks leave Space and arrow keys with the viewer. Tab can still reach the controls.
     auto* ctrlRow = new QHBoxLayout();
     ctrlRow->setSpacing(6);
 
     m_btnPrev = new QPushButton(QStringLiteral("上一个"), m_controlsBar);
-    m_btnPrev->setFocusPolicy(Qt::NoFocus);
+    m_btnPrev->setFocusPolicy(Qt::TabFocus);
     m_btnPlayPause = new QPushButton(QStringLiteral("播放"), m_controlsBar);
-    m_btnPlayPause->setFocusPolicy(Qt::NoFocus);
+    m_btnPlayPause->setFocusPolicy(Qt::TabFocus);
     m_btnPlayPause->setProperty("accent", true);
     m_btnPlayPause->setMinimumWidth(68);
     m_btnNext = new QPushButton(QStringLiteral("下一个"), m_controlsBar);
-    m_btnNext->setFocusPolicy(Qt::NoFocus);
+    m_btnNext->setFocusPolicy(Qt::TabFocus);
 
     connect(m_btnPrev, &QPushButton::clicked, this, &MediaPlayerView::prevRequested);
     connect(m_btnPlayPause, &QPushButton::clicked, this, &MediaPlayerView::togglePlayPause);
     connect(m_btnNext, &QPushButton::clicked, this, &MediaPlayerView::nextRequested);
 
     m_speedCombo = new QComboBox(m_controlsBar);
-    m_speedCombo->setFocusPolicy(Qt::NoFocus);
+    m_speedCombo->setFocusPolicy(Qt::TabFocus);
     m_speedCombo->addItem(QStringLiteral("0.5x"), 0.5);
     m_speedCombo->addItem(QStringLiteral("0.75x"), 0.75);
     m_speedCombo->addItem(QStringLiteral("1.0x"), 1.0);
@@ -333,7 +349,7 @@ void MediaPlayerView::setupControls() {
     });
 
     m_btnLoop = new QPushButton(m_controlsBar);
-    m_btnLoop->setFocusPolicy(Qt::NoFocus);
+    m_btnLoop->setFocusPolicy(Qt::TabFocus);
     m_btnLoop->setToolTip(QStringLiteral("切换循环播放模式"));
     connect(m_btnLoop, &QPushButton::clicked, this, [this]() {
         const int next = (static_cast<int>(m_loopMode) + 1) % 4;
@@ -342,7 +358,7 @@ void MediaPlayerView::setupControls() {
     });
 
     m_btnMute = new QPushButton(QStringLiteral("音量"), m_controlsBar);
-    m_btnMute->setFocusPolicy(Qt::NoFocus);
+    m_btnMute->setFocusPolicy(Qt::TabFocus);
     connect(m_btnMute, &QPushButton::clicked, this, &MediaPlayerView::toggleMute);
 
     m_volumeSlider = new SeekPreviewSlider(Qt::Horizontal, false, m_controlsBar);
@@ -361,46 +377,73 @@ void MediaPlayerView::setupControls() {
         emit hudNotification(QStringLiteral("音量 %1%").arg(val));
     });
 
-    m_btnShotEdit = new QPushButton(QStringLiteral("截图编辑"), m_controlsBar);
-    m_btnShotEdit->setFocusPolicy(Qt::NoFocus);
-    m_btnShotEdit->setToolTip(QStringLiteral("截取当前视频画面并直接送入内置图片编辑器"));
-    connect(m_btnShotEdit, &QPushButton::clicked, this, [this]() {
+    m_btnShot = new QPushButton(QStringLiteral("截图"), m_controlsBar);
+    m_btnShot->setFocusPolicy(Qt::TabFocus);
+    auto* shots = new QMenu(QStringLiteral("截图"), m_btnShot);
+    m_btnShot->setMenu(shots);
+    auto* copy = shots->addAction(QStringLiteral("复制当前帧\tCtrl+C"));
+    auto* save = shots->addAction(QStringLiteral("另存当前帧…\tCtrl+Shift+S"));
+    auto* edit = shots->addAction(QStringLiteral("送入图片编辑器"));
+    connect(shots, &QMenu::triggered, this, [this, copy, save, edit](QAction* choice) {
         const QImage frame = captureCurrentVideoFrame();
         if (frame.isNull()) {
             emit statusNotification(QStringLiteral("当前无法截取视频帧，请等待视频加载画面。"));
             return;
         }
-        m_backend->pause();
-        emit screenshotToEditorRequested(frame, makeSnapshotBaseName());
+        if (choice == edit) {
+            m_backend->pause();
+            emit screenshotToEditorRequested(frame, makeSnapshotBaseName());
+        } else if (choice == copy) {
+            FileOperations::copyImageToClipboard(frame);
+            emit hudNotification(QStringLiteral("已复制当前帧"));
+        } else if (choice == save) {
+            emit screenshotSaveRequested(frame, makeSnapshotBaseName());
+        }
     });
 
-    m_btnShotSave = new QPushButton(QStringLiteral("截图另存"), m_controlsBar);
-    m_btnShotSave->setFocusPolicy(Qt::NoFocus);
-    m_btnShotSave->setToolTip(QStringLiteral("保存当前视频画面为图片并复制到剪贴板"));
-    connect(m_btnShotSave, &QPushButton::clicked, this, [this]() {
-        const QImage frame = captureCurrentVideoFrame();
-        if (frame.isNull()) {
-            emit statusNotification(QStringLiteral("当前无法截取视频帧。"));
-            return;
+    m_btnMore = new QPushButton(QStringLiteral("更多"), m_controlsBar);
+    m_btnMore->setFocusPolicy(Qt::TabFocus);
+    auto* options = new QMenu(m_btnMore);
+    m_btnMore->setMenu(options);
+    connect(options, &QMenu::aboutToShow, this, [this, options, shots] {
+        options->clear();
+        if (m_btnPrev->isHidden()) {
+            options->addAction(m_btnPrev->text(), this, &MediaPlayerView::prevRequested);
+            options->addAction(m_btnNext->text(), this, &MediaPlayerView::nextRequested);
         }
-        FileOperations::copyImageToClipboard(frame);
-        emit screenshotSaveRequested(frame, makeSnapshotBaseName());
+        if (m_btnShot->isHidden() && m_currentKind == MediaKind::Video) options->addMenu(shots);
+        if (m_btnFullscreen->isHidden())
+            options->addAction(m_btnFullscreen->text(), this, &MediaPlayerView::fullscreenToggleRequested);
+        if (!options->isEmpty()) options->addSeparator();
+        auto* rates = options->addMenu(QStringLiteral("倍速  %1").arg(m_speedCombo->currentText()));
+        for (int i = 0; i < m_speedCombo->count(); ++i) {
+            auto* action = rates->addAction(m_speedCombo->itemText(i), this, [this, i] {
+                m_speedCombo->setCurrentIndex(i);
+            });
+            action->setCheckable(true);
+            action->setChecked(i == m_speedCombo->currentIndex());
+        }
+        options->addAction(QStringLiteral("切换模式 · %1").arg(m_btnLoop->text()),
+                           m_btnLoop, &QPushButton::click);
+        options->addSeparator();
+        options->addAction(m_backend->isMuted() ? QStringLiteral("取消静音") : QStringLiteral("静音"),
+                           this, &MediaPlayerView::toggleMute);
+        options->addAction(QStringLiteral("增大音量\t↑"), this, [this] { adjustVolumePercent(5); });
+        options->addAction(QStringLiteral("减小音量\t↓"), this, [this] { adjustVolumePercent(-5); });
     });
 
     m_btnFullscreen = new QPushButton(QStringLiteral("全屏"), m_controlsBar);
-    m_btnFullscreen->setFocusPolicy(Qt::NoFocus);
+    m_btnFullscreen->setFocusPolicy(Qt::TabFocus);
     connect(m_btnFullscreen, &QPushButton::clicked, this, &MediaPlayerView::fullscreenToggleRequested);
 
     ctrlRow->addWidget(m_btnPrev);
     ctrlRow->addWidget(m_btnPlayPause);
     ctrlRow->addWidget(m_btnNext);
-    ctrlRow->addSpacing(8);
     ctrlRow->addWidget(m_speedCombo);
     ctrlRow->addWidget(m_btnLoop);
     ctrlRow->addStretch(1);
-    ctrlRow->addWidget(m_btnShotEdit);
-    ctrlRow->addWidget(m_btnShotSave);
-    ctrlRow->addSpacing(6);
+    ctrlRow->addWidget(m_btnShot);
+    ctrlRow->addWidget(m_btnMore);
     ctrlRow->addWidget(m_btnMute);
     ctrlRow->addWidget(m_volumeSlider);
     ctrlRow->addWidget(m_btnFullscreen);
@@ -408,22 +451,64 @@ void MediaPlayerView::setupControls() {
     vlay->addLayout(ctrlRow);
 }
 
+void MediaPlayerView::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    layoutControls();
+}
+
+void MediaPlayerView::layoutControls() {
+    if (!m_controlsBar) return;
+    const int w = width();
+    const bool compact = w < 820;
+    m_timeLabel->setVisible(w >= 245);
+    m_btnPrev->setVisible(w >= 510);
+    m_btnNext->setVisible(w >= 510);
+    m_btnMute->setVisible(w >= 595);
+    m_volumeSlider->setVisible(!compact);
+    m_speedCombo->setVisible(!compact);
+    m_btnLoop->setVisible(!compact);
+    m_btnShot->setVisible(m_currentKind == MediaKind::Video && w >= 395);
+    m_btnFullscreen->setVisible(w >= 300);
+    m_btnMore->setVisible(compact);
+    m_coverLabel->setVisible(height() >= 430 && w >= 275);
+    if (m_overlay) {
+        const int h = m_controlsBar->sizeHint().height();
+        m_controlsBar->setGeometry(0, std::max(0, height()-h), w, h);
+    }
+}
+
+void MediaPlayerView::updateControlsMode() {
+    const bool overlay = m_isFullscreen && m_currentKind == MediaKind::Video;
+    if (overlay != m_overlay) {
+        m_overlay = overlay;
+        if (overlay) {
+            layout()->removeWidget(m_controlsBar);
+#ifdef Q_OS_WIN
+            // The native video surface otherwise covers ordinary sibling widgets.
+            if (QGuiApplication::platformName() == QStringLiteral("windows"))
+                m_controlsBar->setAttribute(Qt::WA_NativeWindow);
+#endif
+            m_controlsBar->raise();
+        } else {
+            layout()->addWidget(m_controlsBar);
+        }
+    }
+    layoutControls();
+    revealFullscreenControls();
+}
+
 void MediaPlayerView::setFullscreenMode(bool fullscreen) {
+    m_videoClick.stop();
     m_isFullscreen = fullscreen;
     m_btnFullscreen->setText(fullscreen ? QStringLiteral("退出全屏") : QStringLiteral("全屏"));
-    if (fullscreen && m_currentKind == MediaKind::Video &&
-        m_backend->playbackState() == PlaybackState::Playing) {
-        m_fsHideTimer.start();
-    } else {
-        m_fsHideTimer.stop();
-        revealFullscreenControls();
-    }
+    updateControlsMode();
 }
 
 void MediaPlayerView::revealFullscreenControls() {
     if (m_controlsHidden) {
         m_controlsHidden = false;
         m_controlsBar->setVisible(true);
+        if (m_overlay) m_controlsBar->raise();
         if (QWidget* vw = m_backend ? m_backend->videoWidget() : nullptr) {
             vw->unsetCursor();
         }
@@ -442,7 +527,8 @@ void MediaPlayerView::hideFullscreenControlsIfIdle() {
         m_backend->playbackState() != PlaybackState::Playing) {
         return;
     }
-    if (m_userSeeking || m_controlsBar->underMouse()) {
+    if (m_userSeeking || m_controlsBar->underMouse() || QApplication::activePopupWidget() ||
+        (QApplication::focusWidget() && m_controlsBar->isAncestorOf(QApplication::focusWidget()))) {
         m_fsHideTimer.start();
         return;
     }
@@ -464,14 +550,16 @@ bool MediaPlayerView::eventFilter(QObject* watched, QEvent* event) {
     if (watched == m_backend->videoWidget()) {
         if (event->type() == QEvent::MouseMove) {
             revealFullscreenControls();
-        } else if (event->type() == QEvent::MouseButtonDblClick) {
+        } else if (event->type() == QEvent::MouseButtonDblClick &&
+                   static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+            m_videoClick.stop();
             emit fullscreenToggleRequested();
             return true;
         } else if (event->type() == QEvent::MouseButtonPress) {
             revealFullscreenControls();
             auto* me = static_cast<QMouseEvent*>(event);
             if (me->button() == Qt::LeftButton) {
-                togglePlayPause();
+                m_videoClick.start(QApplication::doubleClickInterval());
                 return true;
             }
         } else if (event->type() == QEvent::Wheel) {
@@ -498,7 +586,7 @@ bool MediaPlayerView::eventFilter(QObject* watched, QEvent* event) {
     return QWidget::eventFilter(watched, event);
 }
 
-void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind) {
+void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind, qint64 startAtMs) {
     releaseCurrentMedia();
 
     m_ended = false;
@@ -514,23 +602,20 @@ void MediaPlayerView::openMedia(const QString& filePath, MediaKind kind) {
 
     const bool isVideo = (kind == MediaKind::Video);
     m_stage->setCurrentIndex(isVideo ? 0 : 1);
-    m_btnShotEdit->setVisible(isVideo);
-    m_btnShotSave->setVisible(isVideo);
-    revealFullscreenControls();
+    updateControlsMode();
 
-    const qint64 savedPos = AppConfig::instance().playbackPosition(filePath);
-    m_pendingResume = savedPos > 0;
-    m_backend->setPlaybackRate(m_speedCombo->currentData().toDouble());
-    m_backend->open(filePath, savedPos);
-
-    if (savedPos > 2000) {
-        emit statusNotification(
-            QStringLiteral("已自动续播至 %1").arg(MediaTypes::formatDurationMs(savedPos)));
-    }
-
-    if (!isVideo) {
-        updateAudioCardUi(m_backend->trackInfo());
-    }
+    const auto generation = ++m_openGeneration;
+    const auto openAt = [this, generation, filePath, isVideo](qint64 savedPos) {
+        if (generation != m_openGeneration || filePath != m_currentPath) return;
+        m_pendingResume = savedPos > 0;
+        m_backend->setPlaybackRate(m_speedCombo->currentData().toDouble());
+        m_backend->open(filePath, savedPos);
+        if (savedPos >= 2000)
+            emit statusNotification(QStringLiteral("已自动续播至 %1").arg(MediaTypes::formatDurationMs(savedPos)));
+        if (!isVideo) updateAudioCardUi(m_backend->trackInfo());
+    };
+    if (startAtMs >= 0) openAt(startAtMs);
+    else AppConfig::instance().withPlaybackPosition(filePath, this, openAt);
 }
 
 void MediaPlayerView::stopAndSaveProgress() {
@@ -539,8 +624,10 @@ void MediaPlayerView::stopAndSaveProgress() {
 
 void MediaPlayerView::releaseCurrentMedia() {
     if (m_currentPath.isEmpty()) return;
-    m_fsHideTimer.stop();
+    ++m_openGeneration;
+    m_videoClick.stop();
     revealFullscreenControls();
+    m_fsHideTimer.stop();
     // Snapshot before releaseSource(), which resets position and may emit signals synchronously.
     persistCurrentProgress();
     m_currentPath.clear();
@@ -557,6 +644,8 @@ void MediaPlayerView::persistCurrentProgress() {
 }
 
 void MediaPlayerView::togglePlayPause() {
+    m_videoClick.stop();
+    if (m_currentPath.isEmpty()) return;
     if (m_backend->playbackState() == PlaybackState::Playing) {
         m_backend->pause();
         emit hudNotification(QStringLiteral("已暂停"));

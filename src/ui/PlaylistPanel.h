@@ -18,6 +18,7 @@ public:
     explicit PlaylistPanel(MediaListModel* files, QWidget* parent = nullptr);
 
     void setActiveIndex(int index);
+    PlaylistFilter& filter() { return m_filter; }
     const PlaylistFilter& filter() const { return m_filter; }
     MediaFilter activeFilter() const;
 

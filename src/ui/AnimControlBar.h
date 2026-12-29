@@ -17,6 +17,7 @@ class AnimControlBar : public QWidget {
 public:
     explicit AnimControlBar(QWidget* parent = nullptr);
 
+    void setSharedCache(ImageCache* cache) { m_stream.setSharedCache(cache); }
     void setAnimation(const LoadedImage& first, qint64 historyBytes);
     void clearAnimation();
     bool hasAnimation() const { return m_stream.count() > 1; }

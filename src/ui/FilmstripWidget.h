@@ -13,6 +13,7 @@ class QListView;
 namespace iris {
 
 class MediaListModel;
+class PlaylistFilter;
 
 class FilmstripWidget : public QWidget {
     Q_OBJECT
@@ -22,6 +23,8 @@ public:
 
     ~FilmstripWidget() override;
     void setActiveIndex(int index);
+    void setFilter(PlaylistFilter* filter);
+    void setCompact(bool compact);
     void refreshEntryThumbnail(const QString& filePath);
 
 signals:
@@ -34,6 +37,8 @@ protected:
 
 private:
     friend class MainWindowTest;
+    int sourceRow(int row) const;
+    int visibleRow(int row) const;
     void requestVisibleThumbnails();
     QIcon iconAt(int row);
     QIcon makePlaceholderIcon(MediaKind kind) const;
@@ -43,6 +48,7 @@ private:
     ImageCache::Tracker m_requests = std::make_shared<std::atomic<quint64>>(0);
     QListView* m_list = nullptr;
     MediaListModel* m_files;
+    QPointer<PlaylistFilter> m_filter;
     QTimer m_refresh;
     QHash<MediaKind, QIcon> m_placeholders;
     QHash<int, QIcon> m_icons;

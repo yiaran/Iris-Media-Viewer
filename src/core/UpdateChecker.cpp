@@ -11,6 +11,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QSaveFile>
+#include <QRegularExpression>
 #include <QUrl>
 
 namespace iris {
@@ -20,6 +21,8 @@ constexpr int kCheckTimeoutMs = 8000;
 constexpr int kDownloadTimeoutMs = 30000;
 
 int scoreAssetCandidate(const QString& nameLower) {
+    // A delta archive is never a usable standalone download.
+    if (nameLower.startsWith(QStringLiteral("iris_update_"))) return -1;
     if (nameLower.endsWith(QStringLiteral(".zip"))) {
         if (nameLower.contains(QStringLiteral("portable")) || nameLower.contains(QStringLiteral("win"))) {
             return 100;
@@ -96,6 +99,15 @@ bool UpdateChecker::parseLatestReleaseJson(const QByteArray& jsonData,
         : pubIso;
 
     // Pick the best Windows portable archive asset if attached to the release
+    static const QRegularExpression stable(QStringLiteral(R"(^v(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})\.(0|[1-9]\d{0,3})$)"));
+    static const QRegularExpression digestPattern(QStringLiteral("^sha256:[0-9a-fA-F]{64}$"));
+    const auto repo = QStringLiteral("https://github.com/") + appinfo::defaultGithubRepoSlug();
+    const auto prefix = repo + QStringLiteral("/releases/download/") + tag + QLatin1Char('/');
+    const auto fullName = QStringLiteral("Iris_Portable_%1_win64.zip").arg(tag);
+    const auto patchName = QStringLiteral("Iris_Update_v%1_to_%2_win64.zip").arg(appinfo::currentVersion(), tag);
+    const bool official = stable.match(tag).hasMatch() && !obj.value("draft").toBool() && !obj.value("prerelease").toBool() &&
+        appinfo::compareSemVer(out.version, appinfo::currentVersion()) > 0 &&
+        out.htmlUrl == repo + QStringLiteral("/releases/tag/") + tag;
     int bestScore = -1;
     const QJsonArray assets = obj.value(QStringLiteral("assets")).toArray();
     for (const QJsonValue& val : assets) {
@@ -105,7 +117,18 @@ bool UpdateChecker::parseLatestReleaseJson(const QByteArray& jsonData,
         if (name.isEmpty() || dlUrl.isEmpty()) {
             continue;
         }
-        const int score = scoreAssetCandidate(name.toLower());
+        const auto url = QUrl(dlUrl);
+        if (url.scheme() != QStringLiteral("https") || url.host().isEmpty() || !url.userInfo().isEmpty() ||
+            name.contains('/') || name.contains('\\') || name.contains(':')) continue;
+        const auto size = a.value("size").toInteger();
+        const auto digest = a.value("digest").toString();
+        if (official && (name == fullName || name == patchName) && dlUrl == prefix + name &&
+            a.value("state").toString() == QStringLiteral("uploaded") &&
+            size > 0 && size <= 160LL * 1024 * 1024 && digestPattern.match(digest).hasMatch()) {
+            auto& asset = name == fullName ? out.full : out.patch;
+            asset = {dlUrl, QByteArray::fromHex(digest.mid(7).toLatin1()), size};
+        }
+        const int score = name == fullName ? 110 : scoreAssetCandidate(name.toLower());
         if (score > bestScore) {
             bestScore = score;
             out.assetName = name;
@@ -113,6 +136,7 @@ bool UpdateChecker::parseLatestReleaseJson(const QByteArray& jsonData,
             out.assetSizeBytes = static_cast<qint64>(a.value(QStringLiteral("size")).toDouble());
         }
     }
+    if (!out.full.valid() || out.patch.bytes >= out.full.bytes) out.patch = {};
     return true;
 }
 
@@ -137,7 +161,7 @@ void UpdateChecker::checkLatestRelease(const QString& repoSlugOverride, bool sil
     QNetworkReply* reply = ensureNam()->get(req);
     m_checkReply = reply;
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, silentMode]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, silentMode, slug]() {
         if (m_checkReply == reply) {
             m_checkReply.clear();
         }
@@ -167,6 +191,13 @@ void UpdateChecker::checkLatestRelease(const QString& repoSlugOverride, bool sil
             return;
         }
 
+        // A custom repository may advertise the same asset names. Do not let
+        // its metadata authorize executable replacement.
+        if (slug.compare(appinfo::defaultGithubRepoSlug(), Qt::CaseInsensitive) != 0) {
+            info.full = {};
+            info.patch = {};
+        }
+
         // Persist last check timestamp
         auto& cfg = AppConfig::instance();
         cfg.setLastUpdateCheckEpochSec(QDateTime::currentSecsSinceEpoch());
@@ -192,20 +223,32 @@ bool UpdateChecker::isDownloading() const {
     return !m_downloadReply.isNull();
 }
 
-void UpdateChecker::downloadAsset(const QString& url, const QString& targetFilePath) {
+void UpdateChecker::drainDownload(QNetworkReply* reply) {
+    if (reply != m_downloadReply || !m_saveFile || !m_downloadError.isEmpty() || m_downloadCanceled) return;
+    const auto bytes = reply->readAll();
+    if (m_expectedBytes > 0 && bytes.size() > m_expectedBytes - m_saveFile->pos())
+        m_downloadError = QStringLiteral("下载内容超出预期大小。");
+    else if (m_saveFile->write(bytes) != bytes.size())
+        m_downloadError = QStringLiteral("写入下载文件失败，请检查磁盘空间。");
+    if (!m_downloadError.isEmpty() && !reply->isFinished()) reply->abort();
+}
+
+void UpdateChecker::downloadAsset(const QString& url, const QString& targetFilePath, qint64 expectedBytes) {
     cancelDownload();
 
-    if (url.isEmpty() || targetFilePath.isEmpty()) {
-        emit downloadFinished(false, QString(), QStringLiteral("无效的下载地址或保存路径。"));
+    m_downloadError.clear();
+    m_expectedBytes = expectedBytes;
+    if (QUrl(url).scheme() != QStringLiteral("https") || targetFilePath.isEmpty()) {
+        emit downloadFinished(false, QString(), QStringLiteral("无效的下载地址或保存路径。"), false);
         return;
     }
 
     m_saveFile = new QSaveFile(targetFilePath, this);
     if (!m_saveFile->open(QIODevice::WriteOnly)) {
         const QString err = m_saveFile->errorString();
-        m_saveFile->deleteLater();
+        delete m_saveFile;
         m_saveFile = nullptr;
-        emit downloadFinished(false, QString(), QStringLiteral("无法创建保存文件：%1").arg(err));
+        emit downloadFinished(false, QString(), QStringLiteral("无法创建保存文件：%1").arg(err), false);
         return;
     }
 
@@ -221,16 +264,15 @@ void UpdateChecker::downloadAsset(const QString& url, const QString& targetFileP
     QNetworkReply* reply = ensureNam()->get(req);
     m_downloadReply = reply;
 
-    connect(reply, &QNetworkReply::readyRead, this, [this, reply]() {
-        if (m_saveFile && m_saveFile->isOpen()) {
-            m_saveFile->write(reply->readAll());
-        }
-    });
+    reply->setReadBufferSize(512 * 1024);
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply]() { drainDownload(reply); });
     connect(reply, &QNetworkReply::downloadProgress, this, &UpdateChecker::downloadProgress);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
-        if (m_downloadReply == reply) {
-            m_downloadReply.clear();
-        }
+        if (m_downloadReply != reply) { reply->deleteLater(); return; }
+        drainDownload(reply);
+        m_downloadReply.clear();
+        if (m_saveFile && m_expectedBytes > 0 && m_saveFile->pos() != m_expectedBytes && m_downloadError.isEmpty())
+            m_downloadError = QStringLiteral("更新包下载不完整。");
 
         const bool canceled = m_downloadCanceled;
         const QNetworkReply::NetworkError netErr = reply->error();
@@ -239,11 +281,7 @@ void UpdateChecker::downloadAsset(const QString& url, const QString& targetFileP
         bool ok = false;
         QString finalErr;
         if (m_saveFile) {
-            if (!canceled && netErr == QNetworkReply::NoError) {
-                const QByteArray tail = reply->readAll();
-                if (!tail.isEmpty()) {
-                    m_saveFile->write(tail);
-                }
+            if (!canceled && netErr == QNetworkReply::NoError && m_downloadError.isEmpty()) {
                 ok = m_saveFile->commit();
                 if (!ok) {
                     finalErr = QStringLiteral("写入目标文件失败：%1").arg(m_saveFile->errorString());
@@ -251,14 +289,15 @@ void UpdateChecker::downloadAsset(const QString& url, const QString& targetFileP
             } else {
                 m_saveFile->cancelWriting();
                 finalErr = canceled ? QStringLiteral("已取消下载。")
-                                    : QStringLiteral("下载失败：%1").arg(netErrStr);
+                                    : (!m_downloadError.isEmpty() ? m_downloadError : QStringLiteral("下载失败：%1").arg(netErrStr));
             }
-            m_saveFile->deleteLater();
+            // Close the temporary file before the dialog removes its staging directory.
+            delete m_saveFile;
             m_saveFile = nullptr;
         }
 
         reply->deleteLater();
-        emit downloadFinished(ok, ok ? m_downloadTargetPath : QString(), finalErr);
+        emit downloadFinished(ok, ok ? m_downloadTargetPath : QString(), finalErr, canceled);
     });
 }
 
@@ -270,7 +309,7 @@ void UpdateChecker::cancelDownload() {
     }
     if (m_saveFile) {
         m_saveFile->cancelWriting();
-        m_saveFile->deleteLater();
+        delete m_saveFile;
         m_saveFile = nullptr;
     }
 }

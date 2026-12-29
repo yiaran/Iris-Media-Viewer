@@ -17,8 +17,6 @@ namespace iris {
 MetadataPanel::MetadataPanel(QWidget* parent)
     : QWidget(parent) {
     setProperty("sidePanel", true);
-    setMinimumWidth(270);
-    setMaximumWidth(350);
 
     auto* outer = new QVBoxLayout(this);
     outer->setContentsMargins(10, 10, 10, 10);
@@ -63,9 +61,9 @@ MetadataPanel::MetadataPanel(QWidget* parent)
     auto* btnRow = new QHBoxLayout();
     btnRow->setSpacing(6);
     m_btnCopyPath = new QPushButton(QStringLiteral("复制路径"), this);
-    m_btnCopyPath->setFocusPolicy(Qt::NoFocus);
+    m_btnCopyPath->setFocusPolicy(Qt::TabFocus);
     m_btnReveal = new QPushButton(QStringLiteral("定位文件"), this);
-    m_btnReveal->setFocusPolicy(Qt::NoFocus);
+    m_btnReveal->setFocusPolicy(Qt::TabFocus);
     btnRow->addWidget(m_btnCopyPath);
     btnRow->addWidget(m_btnReveal);
     outer->addLayout(btnRow);

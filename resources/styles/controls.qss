@@ -1,0 +1,76 @@
+/* Shared geometry for both palettes. Keep all dimensions in logical pixels. */
+QToolBar {
+    spacing: 3px;
+    padding: 5px 8px;
+}
+QToolBar QToolButton {
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 5px 8px;
+    min-height: 18px;
+    background: transparent;
+}
+QToolBar QToolButton:hover {
+    background-color: rgba(96, 141, 212, 37);
+}
+QToolBar QToolButton:checked, QToolBar QToolButton:pressed {
+    background-color: #2563EB;
+    color: white;
+}
+QToolBar QToolButton:disabled { background: transparent; }
+QToolBar::separator {
+    width: 1px;
+    margin: 6px 4px;
+    background-color: rgba(123, 139, 166, 92);
+}
+QToolButton::menu-indicator { subcontrol-position: right center; }
+QStatusBar { padding: 2px 8px; }
+QStatusBar::item { border: none; }
+QStatusBar QLabel { background: transparent; padding: 0 4px; }
+QSplitter::handle:horizontal { background: rgba(124, 145, 177, 36); }
+QSplitter::handle:horizontal:hover { background: #3B82F6; }
+QWidget[mediaControls="true"] QPushButton {
+    min-height: 18px;
+    padding: 4px 8px;
+    border: 1px solid transparent;
+    background: transparent;
+}
+QWidget[mediaControls="true"] QPushButton:hover { background: rgba(96, 141, 212, 50); }
+QWidget[mediaControls="true"] QPushButton[accent="true"] { color: white; background: #2563EB; }
+QWidget[mediaControls="true"] QPushButton[accent="true"]:hover { background: #1D4ED8; }
+QToolBar QToolButton:focus, QToolButton:focus, QPushButton:focus,
+QWidget[mediaControls="true"] QPushButton:focus, QComboBox:focus, QLineEdit:focus,
+QAbstractSpinBox:focus, QListView:focus {
+    border: 1px solid #5295FF;
+}
+QSlider::handle:horizontal:focus { border: 2px solid #5295FF; }
+QCheckBox:focus, QTabBar:focus { outline: 1px solid #5295FF; }
+QCheckBox::indicator:checked { image: url(:/icons/check.svg); }
+QComboBox::down-arrow {
+    image: url(:/icons/chevron-down.svg);
+    width: 11px;
+    height: 8px;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    width: 20px;
+    border: none;
+    background: transparent;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button { subcontrol-position: top right; }
+QSpinBox::down-button, QDoubleSpinBox::down-button { subcontrol-position: bottom right; }
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: rgba(96, 141, 212, 37);
+}
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: url(:/icons/chevron-up.svg);
+    width: 10px;
+    height: 7px;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: url(:/icons/chevron-down.svg);
+    width: 10px;
+    height: 7px;
+}

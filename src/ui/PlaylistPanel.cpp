@@ -14,21 +14,19 @@ namespace iris {
 PlaylistPanel::PlaylistPanel(MediaListModel* files, QWidget* parent)
     : QWidget(parent), m_filter(files, this) {
     setProperty("sidePanel", true);
-    setMinimumWidth(265);
-    setMaximumWidth(340);
 
     auto* lay = new QVBoxLayout(this);
     lay->setContentsMargins(10, 10, 10, 10);
     lay->setSpacing(8);
 
-    auto* header = new QLabel(QStringLiteral("同目录播放列表"), this);
+    auto* header = new QLabel(QStringLiteral("文件列表"), this);
     header->setProperty("heading", true);
     lay->addWidget(header);
 
     auto* filterRow = new QHBoxLayout();
     filterRow->setSpacing(6);
     m_filterCombo = new QComboBox(this);
-    m_filterCombo->setFocusPolicy(Qt::NoFocus);
+    m_filterCombo->setFocusPolicy(Qt::TabFocus);
     m_filterCombo->addItem(QStringLiteral("全部媒体"), static_cast<int>(MediaFilter::All));
     m_filterCombo->addItem(QStringLiteral("仅图片"), static_cast<int>(MediaFilter::ImagesOnly));
     m_filterCombo->addItem(QStringLiteral("仅视频"), static_cast<int>(MediaFilter::VideosOnly));
@@ -47,6 +45,7 @@ PlaylistPanel::PlaylistPanel(MediaListModel* files, QWidget* parent)
     m_list = new QListView(this);
     m_list->setObjectName(QStringLiteral("playlistList"));
     m_list->setModel(&m_filter);
+    m_list->setTextElideMode(Qt::ElideMiddle);
     m_list->setUniformItemSizes(true);
     m_list->setEditTriggers(QAbstractItemView::NoEditTriggers);
     m_list->setAlternatingRowColors(false);
@@ -58,6 +57,7 @@ PlaylistPanel::PlaylistPanel(MediaListModel* files, QWidget* parent)
     });
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this]() {
         rebuildVisibleList();
+        emit filterChanged(activeFilter());
     });
     connect(m_list, &QListView::clicked, this, [this](const QModelIndex& idx) {
         if (idx.isValid()) emit fileSelected(idx.data(Qt::UserRole).toString());

@@ -12,18 +12,19 @@ class QSpinBox;
 namespace iris {
 
 class UpdateChecker;
+class ImageCache;
 
 class SettingsDialog : public QDialog {
     Q_OBJECT
 
 public:
     explicit SettingsDialog(const QString& activeRenderBackend,
-                            qint64 currentCacheBytes,
+                            ImageCache& cache,
                             QWidget* parent = nullptr);
 
 signals:
     void settingsApplied();
-    void clearCacheRequested();
+    void cacheCleared();
 
 private:
     void applyAndClose();
@@ -37,6 +38,7 @@ private:
     QComboBox* m_renderCombo = nullptr;
     QCheckBox* m_residentCheck = nullptr;
     QCheckBox* m_autoStartCheck = nullptr;
+    bool m_initialAutoStart = false;
     QComboBox* m_windowBehaviorCombo = nullptr;
     QSpinBox* m_cacheSpin = nullptr;
     QLabel* m_cacheUsageLabel = nullptr;

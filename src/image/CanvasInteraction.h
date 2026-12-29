@@ -37,7 +37,7 @@ public:
 
     // View controls
     void fitToWindow(const QSize& viewportSize);
-    void setActualPixels();
+    void setActualPixels(double deviceRatio, double previewScale);
     void zoomByFactor(double factor, const QPointF& anchorWidgetPos, const QSize& viewportSize);
     void zoomByFactorSmooth(double factor, const QPointF& anchorWidgetPos, const QSize& viewportSize);
     void setZoom(double newZoom, const QPointF& anchorWidgetPos, const QSize& viewportSize);
@@ -92,6 +92,7 @@ private:
     void paintRotationGuide(QPainter& p, const QSize& viewportSize) const;
 
     CanvasState m_state;
+    double m_pixelRatio = 1.0;
 
     // Smooth damped zoom animation state
     QTimer m_zoomAnimTimer;

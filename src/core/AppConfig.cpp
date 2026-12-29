@@ -2,13 +2,8 @@
 
 #include <QCoreApplication>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QLockFile>
 #include <QMutexLocker>
-#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 #include <algorithm>
@@ -16,8 +11,7 @@
 namespace iris {
 
 namespace {
-constexpr int kMaxHistoryEntries = 500;
-constexpr int kLockTimeoutMs = 1500;
+QString historyKey(const QString& file) { return QDir::cleanPath(QFileInfo(file).absoluteFilePath()).toLower(); }
 } // namespace
 
 AppConfig& AppConfig::instance() {
@@ -36,13 +30,26 @@ AppConfig::AppConfig() {
             m_storageDir = QDir::tempPath() + QStringLiteral("/Iris");
         }
     }
+    m_store.reset(m_storageDir);
     load();
+    if (auto* app = QCoreApplication::instance()) {
+        // A startup probe or a forwarded invocation can exit without app.exec().
+        // Join writers while Qt's settings/file infrastructure is still alive.
+        qAddPostRoutine([] { AppConfig::instance().flush(); });
+        QObject::connect(app, &QCoreApplication::aboutToQuit, app, [this] {
+            save();
+            if (!flush()) qWarning("Iris: settings or playback history could not be persisted.");
+        });
+    }
 }
 
 void AppConfig::setStorageDirectory(const QString& dirPath) {
-    QMutexLocker locker(&m_mutex);
-    m_storageDir = dirPath;
-    QDir().mkpath(m_storageDir);
+    m_store.reset(dirPath);
+    {
+        QMutexLocker locker(&m_mutex);
+        m_storageDir = dirPath;
+    }
+    load();
 }
 
 QString AppConfig::storageDirectory() const {
@@ -54,19 +61,10 @@ QString AppConfig::configFilePath() const {
     return m_storageDir + QStringLiteral("/config.ini");
 }
 
-QString AppConfig::historyFilePath() const {
-    return m_storageDir + QStringLiteral("/playback_history.json");
-}
-
-QString AppConfig::historyLockPath() const {
-    return m_storageDir + QStringLiteral("/playback_history.lock");
-}
-
-QString AppConfig::configLockPath() const {
-    return m_storageDir + QStringLiteral("/config.lock");
-}
-
 void AppConfig::load() {
+    // A deliberate reload synchronizes local writes. The ordinary media path
+    // never reloads settings or waits for a file lock.
+    if (!m_store.flush()) return;
     QMutexLocker locker(&m_mutex);
     if (!QFileInfo::exists(configFilePath())) {
         // Skip lock-file disk I/O during cold start when no persisted config exists yet
@@ -87,12 +85,9 @@ void AppConfig::load() {
         m_defaultVolume = 0.85f;
         m_defaultMuted = false;
         m_lastOpenDir.clear();
+        m_saved = snapshot();
         return;
     }
-
-    QLockFile lock(configLockPath());
-    lock.setStaleLockTime(5000);
-    lock.tryLock(kLockTimeoutMs);
 
     QSettings settings(configFilePath(), QSettings::IniFormat);
     m_themeMode = static_cast<ThemeMode>(
@@ -119,43 +114,43 @@ void AppConfig::load() {
     m_defaultMuted = settings.value(QStringLiteral("media/defaultMuted"), false).toBool();
     m_lastOpenDir = settings.value(QStringLiteral("general/lastOpenDirectory")).toString();
 
-    if (lock.isLocked()) {
-        lock.unlock();
-    }
+    m_saved = snapshot();
+}
+
+QVariantMap AppConfig::snapshot() const {
+    QVariantMap result;
+    result.insert(QStringLiteral("ui/themeMode"), static_cast<int>(m_themeMode));
+    result.insert(QStringLiteral("performance/renderEngineMode"), static_cast<int>(m_renderMode));
+    result.insert(QStringLiteral("viewer/wheelActionMode"), static_cast<int>(m_wheelMode));
+    result.insert(QStringLiteral("performance/cacheBudgetMB"), m_cacheBudgetMB);
+    result.insert(QStringLiteral("editor/confirmBeforeOverwrite"), m_confirmBeforeOverwrite);
+    result.insert(QStringLiteral("ui/showFilmstripByDefault"), m_showFilmstrip);
+    result.insert(QStringLiteral("performance/keepResidentInBackground"), m_keepResidentInBackground);
+    result.insert(QStringLiteral("performance/autoStartInBackground"), m_autoStartInBackground);
+    result.insert(QStringLiteral("performance/multiWindowOnOpen"), m_multiWindowOnOpen);
+    result.insert(QStringLiteral("updates/autoCheckUpdates"), m_autoCheckUpdates);
+    result.insert(QStringLiteral("updates/lastCheckEpochSec"), m_lastUpdateCheckEpochSec);
+    result.insert(QStringLiteral("updates/skippedVersion"), m_skippedUpdateVersion);
+    result.insert(QStringLiteral("updates/repoSlug"), m_updateRepoSlug);
+    result.insert(QStringLiteral("media/loopMode"), static_cast<int>(m_loopMode));
+    result.insert(QStringLiteral("media/defaultVolume"), static_cast<double>(m_defaultVolume));
+    result.insert(QStringLiteral("media/defaultMuted"), m_defaultMuted);
+    result.insert(QStringLiteral("general/lastOpenDirectory"), m_lastOpenDir);
+    return result;
 }
 
 void AppConfig::save() {
     QMutexLocker locker(&m_mutex);
-    QDir().mkpath(m_storageDir);
-
-    QLockFile lock(configLockPath());
-    lock.setStaleLockTime(5000);
-    if (!lock.tryLock(kLockTimeoutMs)) {
-        return;
+    const auto state = snapshot();
+    QVariantMap changed;
+    for (auto it = state.cbegin(); it != state.cend(); ++it) {
+        if (m_saved.value(it.key()) != it.value()) changed.insert(it.key(), it.value());
     }
-
-    QSettings settings(configFilePath(), QSettings::IniFormat);
-    settings.setValue(QStringLiteral("ui/themeMode"), static_cast<int>(m_themeMode));
-    settings.setValue(QStringLiteral("performance/renderEngineMode"), static_cast<int>(m_renderMode));
-    settings.setValue(QStringLiteral("viewer/wheelActionMode"), static_cast<int>(m_wheelMode));
-    settings.setValue(QStringLiteral("performance/cacheBudgetMB"), m_cacheBudgetMB);
-    settings.setValue(QStringLiteral("editor/confirmBeforeOverwrite"), m_confirmBeforeOverwrite);
-    settings.setValue(QStringLiteral("ui/showFilmstripByDefault"), m_showFilmstrip);
-    settings.setValue(QStringLiteral("performance/keepResidentInBackground"), m_keepResidentInBackground);
-    settings.setValue(QStringLiteral("performance/autoStartInBackground"), m_autoStartInBackground);
-    settings.setValue(QStringLiteral("performance/multiWindowOnOpen"), m_multiWindowOnOpen);
-    settings.setValue(QStringLiteral("updates/autoCheckUpdates"), m_autoCheckUpdates);
-    settings.setValue(QStringLiteral("updates/lastCheckEpochSec"), m_lastUpdateCheckEpochSec);
-    settings.setValue(QStringLiteral("updates/skippedVersion"), m_skippedUpdateVersion);
-    settings.setValue(QStringLiteral("updates/repoSlug"), m_updateRepoSlug);
-    settings.setValue(QStringLiteral("media/loopMode"), static_cast<int>(m_loopMode));
-    settings.setValue(QStringLiteral("media/defaultVolume"), static_cast<double>(m_defaultVolume));
-    settings.setValue(QStringLiteral("media/defaultMuted"), m_defaultMuted);
-    settings.setValue(QStringLiteral("general/lastOpenDirectory"), m_lastOpenDir);
-    settings.sync();
-
-    lock.unlock();
+    m_saved = state;
+    m_store.saveSettings(changed);
 }
+
+bool AppConfig::flush() { return m_store.flush(); }
 
 ThemeMode AppConfig::themeMode() const {
     QMutexLocker locker(&m_mutex);
@@ -327,93 +322,22 @@ void AppConfig::setLastOpenDirectory(const QString& dir) {
     m_lastOpenDir = dir;
 }
 
-QHash<QString, qint64> AppConfig::readHistoryUnlocked() const {
-    QHash<QString, qint64> result;
-    QFile f(historyFilePath());
-    if (!f.open(QIODevice::ReadOnly)) {
-        return result;
-    }
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isObject()) {
-        return result;
-    }
-    const QJsonObject obj = doc.object();
-    for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
-        if (it.value().isDouble()) {
-            result.insert(it.key(), static_cast<qint64>(it.value().toDouble()));
-        }
-    }
-    return result;
-}
-
-void AppConfig::writeHistoryUnlocked(const QHash<QString, qint64>& map) const {
-    QJsonObject obj;
-    int count = 0;
-    for (auto it = map.constBegin(); it != map.constEnd(); ++it) {
-        if (count++ >= kMaxHistoryEntries) {
-            break;
-        }
-        obj.insert(it.key(), static_cast<double>(it.value()));
-    }
-    QSaveFile saveFile(historyFilePath());
-    if (!saveFile.open(QIODevice::WriteOnly)) {
-        return;
-    }
-    saveFile.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
-    saveFile.commit();
-}
-
 qint64 AppConfig::playbackPosition(const QString& filePath) const {
-    QMutexLocker locker(&m_mutex);
-    if (!QFileInfo::exists(historyFilePath())) {
-        return 0;
-    }
-    const QString key = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath()).toLower();
+    return m_store.position(historyKey(filePath));
+}
 
-    QLockFile lock(historyLockPath());
-    lock.setStaleLockTime(5000);
-    lock.tryLock(kLockTimeoutMs);
-    const auto map = readHistoryUnlocked();
-    if (lock.isLocked()) {
-        lock.unlock();
-    }
-    return map.value(key, 0);
+void AppConfig::withPlaybackPosition(const QString& filePath, QObject* context,
+                                     std::function<void(qint64)> callback) {
+    m_store.withPosition(historyKey(filePath), context, std::move(callback));
 }
 
 void AppConfig::savePlaybackPosition(const QString& filePath, qint64 positionMs, qint64 durationMs) {
-    if (filePath.isEmpty()) {
-        return;
-    }
-    QMutexLocker locker(&m_mutex);
-    QDir().mkpath(m_storageDir);
-
-    const QString key = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath()).toLower();
-    QLockFile lock(historyLockPath());
-    lock.setStaleLockTime(5000);
-    if (!lock.tryLock(kLockTimeoutMs)) {
-        return;
-    }
-
-    auto map = readHistoryUnlocked();
-    // If near start (<2s) or finished (>96% or remaining <2s), remove saved progress so replay starts cleanly
-    if (positionMs < 2000 || (durationMs > 5000 && (durationMs - positionMs < 2000 || positionMs * 100 / durationMs >= 96))) {
-        map.remove(key);
-    } else {
-        map.insert(key, positionMs);
-    }
-    writeHistoryUnlocked(map);
-    lock.unlock();
+    if (filePath.isEmpty()) return;
+    if (positionMs < 2000 || (durationMs > 5000 && (durationMs - positionMs < 2000 || positionMs >= durationMs * 0.96)))
+        positionMs = 0;
+    m_store.savePosition(historyKey(filePath), positionMs);
 }
 
-void AppConfig::clearPlaybackHistory() {
-    QMutexLocker locker(&m_mutex);
-    QLockFile lock(historyLockPath());
-    lock.setStaleLockTime(5000);
-    if (!lock.tryLock(kLockTimeoutMs)) {
-        return;
-    }
-    QFile::remove(historyFilePath());
-    lock.unlock();
-}
+void AppConfig::clearPlaybackHistory() { m_store.clearHistory(); }
 
 } // namespace iris

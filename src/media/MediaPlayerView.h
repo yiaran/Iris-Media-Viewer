@@ -22,7 +22,8 @@ public:
     explicit MediaPlayerView(QWidget* parent = nullptr, IMediaBackend* backend = nullptr);
     ~MediaPlayerView() override;
 
-    void openMedia(const QString& filePath, MediaKind kind);
+    void openMedia(const QString& filePath, MediaKind kind, qint64 startAtMs = -1);
+    qint64 positionMs() const { return m_backend->positionMs(); }
     void stopAndSaveProgress();
     void releaseCurrentMedia();
     void togglePlayPause();
@@ -52,10 +53,14 @@ signals:
     void loopModeChanged(iris::LoopMode mode);
 
 protected:
+    void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
+    friend class MainWindowTest;
     void setupAudioCard();
+    void layoutControls();
+    void updateControlsMode();
     void setupControls();
     void updateLoopButtonLabel();
     void updateAudioCardUi(const MediaTrackInfo& info);
@@ -83,8 +88,8 @@ private:
     QPushButton* m_btnLoop = nullptr;
     QPushButton* m_btnMute = nullptr;
     QSlider* m_volumeSlider = nullptr;
-    QPushButton* m_btnShotEdit = nullptr;
-    QPushButton* m_btnShotSave = nullptr;
+    QPushButton* m_btnShot = nullptr;
+    QPushButton* m_btnMore = nullptr;
     QPushButton* m_btnFullscreen = nullptr;
 
     QString m_currentPath;
@@ -93,10 +98,13 @@ private:
     bool m_userSeeking = false;
     bool m_ended = false;
     bool m_pendingResume = false;
+    quint64 m_openGeneration = 0;
     bool m_isFullscreen = false;
     bool m_controlsHidden = false;
     qint64 m_durationMs = 0;
     QTimer m_fsHideTimer;
+    QTimer m_videoClick;
+    bool m_overlay = false;
 };
 
 } // namespace iris

@@ -13,6 +13,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QKeyEvent>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTextStream>
 #include <QTimer>
@@ -54,6 +55,9 @@ public:
         AppConfig::instance().setStorageDirectory(settings.path());
         AppConfig::instance().load();
         ThemeManager::instance().applyTheme(ThemeMode::System);
+        // After the window destructor and outside every measured interval,
+        // join pending saves before removing the disposable settings directory.
+        const auto flush = qScopeGuard([] { AppConfig::instance().flush(); });
         MainWindow w(RenderEngineMode::CpuSoftware, input);
         window = &w;
         QTimer timeout;

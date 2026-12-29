@@ -4,6 +4,7 @@
 #include "core/FolderScanner.h"
 #include "core/MediaTypes.h"
 #include "core/UpdateChecker.h"
+#include "core/WinIntegration.h"
 #include "image/AnimationStream.h"
 #include "image/EditCommands.h"
 #include "image/ImageCache.h"
@@ -41,6 +42,19 @@ private:
     }
 
 private slots:
+#ifdef Q_OS_WIN
+    void windowsCommandsBelongToOneDirectory() {
+        const auto command = QStringLiteral("\"D:\\旧版 Iris\\IrisHost.exe\" --background --delay-ms 12000");
+        QVERIFY(WinIntegration::commandTargets(command, "d:/旧版 Iris/IRISHOST.exe"));
+        QVERIFY(!WinIntegration::commandTargets(command, "d:/新版 Iris/IrisHost.exe"));
+        QVERIFY(!WinIntegration::commandTargets(command, "d:/旧版 Iris/Iris.exe"));
+        QVERIFY(!WinIntegration::commandTargets("IrisHost.exe --background", "d:/旧版 Iris/IrisHost.exe"));
+        QVERIFY(!WinIntegration::commandTargets({}, "d:/旧版 Iris/IrisHost.exe"));
+        const auto launch = QStringLiteral("\"E:\\测试目录\\Iris.exe\" \"%1\"");
+        QVERIFY(WinIntegration::commandTargets(launch, "e:/测试目录/Iris.exe"));
+        QVERIFY(!WinIntegration::commandTargets(launch, "e:/测试目录2/Iris.exe"));
+    }
+#endif
     void testMediaTypeDetectionAndFormatting() {
         QCOMPARE(MediaTypes::detectKind("photo.JPG"), MediaKind::Image);
         QCOMPARE(MediaTypes::detectKind("photo.heic"), MediaKind::Image);
@@ -513,10 +527,13 @@ private slots:
         QVERIFY(!first.needsStage2Upgrade());
         QCOMPARE(first.estimatedBytes(), first.image.sizeInBytes());
         first.stamp = FileStamp::read(path);
+        ImageCache cache;
         AnimationStream stream;
+        stream.setSharedCache(&cache);
         QSignalSpy failed(&stream, &AnimationStream::failed);
         stream.start(first, 512);
         QCOMPARE(stream.count(), 602);
+        QTRY_VERIFY(cache.currentBytesUsed() > 0);
         for (int i : {1, 600, 601, 600, 2, 0}) {
             stream.request(i);
             QTRY_COMPARE(stream.index(), i);
@@ -524,6 +541,14 @@ private slots:
             QVERIFY(stream.historyBytes() <= 512);
         }
         QCOMPARE(failed.size(), 0);
+        cache.clear();
+        QTest::qWait(80);
+        QCOMPARE(stream.historyBytes(), 0);
+        QCOMPARE(cache.currentBytesUsed(), 0);
+        QCOMPARE(stream.current().pixelColor(0, 0), QColor(Qt::black));
+        stream.request(601);
+        QTRY_COMPARE(stream.index(), 601);
+        QCOMPARE(stream.current().pixelColor(0, 0), QColor(Qt::white));
         stream.request(550);
         stream.stop();
         QCOMPARE(stream.count(), 0);
@@ -615,6 +640,79 @@ private slots:
         QCOMPARE(cfg.keepResidentInBackground(), false);
         QCOMPARE(cfg.autoStartInBackground(), true);
         QCOMPARE(cfg.multiWindowOnOpen(), false);
+    }
+
+    void testExactPatchHistoryAndCleanBranch() {
+        for (auto format : {QImage::Format_RGB32, QImage::Format_ARGB32_Premultiplied}) {
+            auto original = makeTestPhoto(1200, 800).convertToFormat(format);
+            if (original.hasAlphaChannel()) original.fill(QColor(80, 160, 200, 80));
+            EditDocument doc;
+            doc.load(original, "base.png");
+            auto* history = doc.undoStack();
+            AnnotationItem item;
+            item.type = AnnotationType::Rectangle;
+            item.rect = QRectF(34, 17, 42, 56);
+            doc.applyAnnotation(item);
+            const auto first = doc.baseImage();
+            QVERIFY(first != original);
+            QVERIFY(history->bytes() > 0 && history->bytes() < original.sizeInBytes()/8);
+            doc.markSavedClean();
+            item.type = AnnotationType::Brush;
+            item.points = {{48, 25}, {0, 0}, {110, 43}};
+            doc.applyAnnotation(item);
+            const auto second = doc.baseImage();
+            QVERIFY(second != first);
+            doc.applyRotate90(true);
+            const auto third = doc.baseImage();
+            history->undo();
+            QCOMPARE(doc.baseImage(), second);
+            history->undo();
+            QCOMPARE(doc.baseImage(), first);
+            QVERIFY(!doc.isDirty());
+            history->undo();
+            QCOMPARE(doc.baseImage().format(), original.format());
+            QCOMPARE(doc.baseImage(), original);
+            QVERIFY(doc.isDirty());
+            history->redo();
+            QCOMPARE(doc.baseImage(), first);
+            history->redo();
+            QCOMPARE(doc.baseImage(), second);
+            history->redo();
+            QCOMPARE(doc.baseImage(), third);
+            doc.markSavedClean();
+            history->undo();
+            doc.applyCrop({23, 4, 230, 120});
+            QVERIFY(doc.isDirty());
+            QVERIFY(!history->canRedo());
+        }
+    }
+
+    void testSharedHistoryBudget() {
+        ImageCache cache;
+        cache.setMemoryBudgetMB(128);
+        EditDocument left, right;
+        for (auto* doc : {&left, &right}) {
+            doc->setSharedCache(&cache);
+            doc->load(makeTestPhoto(2048, 4096), "large.png");
+            doc->applyFlip(true, false);
+            doc->applyFlip(false, true);
+            QCOMPARE(doc->undoStack()->count(), 2);
+        }
+        QCOMPARE(cache.currentBytesUsed(), 128LL * 1024 * 1024);
+        cache.setMemoryBudgetMB(64);
+        QVERIFY(cache.currentBytesUsed() <= 64LL * 1024 * 1024);
+        QVERIFY(left.isDirty() && right.isDirty());
+        cache.clear();
+        QVERIFY(left.undoStack()->canUndo() || right.undoStack()->canUndo());
+        QCOMPARE(left.undoStack()->bytes()+right.undoStack()->bytes(), cache.currentBytesUsed());
+        left.clear();
+        right.clear();
+        QCOMPARE(cache.currentBytesUsed(), 0);
+        QVERIFY(ImageProcessor::resize(makeTestPhoto(3, 2), {65535, 65535}).isNull());
+        std::atomic_bool canceled = true;
+        ColorAdjustments adj;
+        adj.invert = true;
+        QVERIFY(ImageProcessor::applyColorAdjustments(makeTestPhoto(720, 480), adj, &canceled).isNull());
     }
 
     void testSemVerAndGithubReleaseParser() {

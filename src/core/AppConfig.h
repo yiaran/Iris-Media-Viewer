@@ -1,6 +1,6 @@
 #pragma once
 
-#include <QHash>
+#include "core/StateStore.h"
 #include <QMutex>
 #include <QString>
 #include <QtTypes>
@@ -41,6 +41,7 @@ public:
 
     void load();
     void save();
+    bool flush();
 
     ThemeMode themeMode() const;
     void setThemeMode(ThemeMode mode);
@@ -95,6 +96,8 @@ public:
 
     // Multi-process safe playback position memory (milliseconds)
     qint64 playbackPosition(const QString& filePath) const;
+    void withPlaybackPosition(const QString& filePath, QObject* context,
+                              std::function<void(qint64)> callback);
     void savePlaybackPosition(const QString& filePath, qint64 positionMs, qint64 durationMs);
     void clearPlaybackHistory();
 
@@ -102,12 +105,9 @@ private:
     AppConfig();
 
     QString configFilePath() const;
-    QString historyFilePath() const;
-    QString historyLockPath() const;
-    QString configLockPath() const;
-
-    QHash<QString, qint64> readHistoryUnlocked() const;
-    void writeHistoryUnlocked(const QHash<QString, qint64>& map) const;
+    QVariantMap snapshot() const;
+    QVariantMap m_saved;
+    StateStore m_store;
 
     mutable QMutex m_mutex;
     QString m_storageDir;

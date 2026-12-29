@@ -4,6 +4,7 @@
 #include "image/IImageCanvas.h"
 
 #include <QImage>
+#include <QPointer>
 #include <QElapsedTimer>
 #include <QSize>
 #include <QTimer>
@@ -12,6 +13,7 @@
 #include <memory>
 
 namespace iris {
+class ImageCache;
 
 // CPU-optimized renderer:
 // - Lazy color preview base (never stalls plain image viewing!)
@@ -27,6 +29,8 @@ public:
     QWidget* widget() override { return this; }
     QString backendName() const override { return QStringLiteral("CPU 兼容优化 (QPainter)"); }
     bool isHardwareAccelerated() const override { return false; }
+    void setSharedCache(ImageCache* cache);
+    QImage adjustedImage() const { return m_adjustedFull; }
     void onImageUpdated() override;
     void onColorAdjustmentsUpdated() override;
     void requestRepaint() override { update(); }
@@ -48,7 +52,12 @@ protected:
 private:
     bool m_pendingPaint = false;
     void rebuildPreviewBase();
-    void updateAdjustedImages(bool fullResolution);
+    void updateAdjustedImages();
+    void requestFullColor();
+    void cancelFullColor();
+    void accountCaches();
+    QPointer<ImageCache> m_cache;
+    std::shared_ptr<std::atomic_bool> m_colorCancel;
     void invalidateRenderCaches();
     const QImage* selectMipSource(const QImage* base, int physDstW, int physDstH);
     void scheduleAsyncSettledCache(const QImage& src, const QSize& targetPhys);

@@ -1,8 +1,10 @@
 #include "image/ImageViewportWidget.h"
 
 #include "image/CpuImageCanvas.h"
+#include "image/ImageCache.h"
 #include "image/GpuImageCanvas.h"
 
+#include <QEvent>
 #include <cmath>
 
 namespace iris {
@@ -19,7 +21,7 @@ ImageViewportWidget::ImageViewportWidget(RenderEngineMode initialMode, QWidget* 
     connect(&m_interaction, &CanvasInteraction::interactionFinished, this, [this]() {
         if (m_activeCanvas) m_activeCanvas->requestRepaint();
     });
-    connect(&m_interaction, &CanvasInteraction::zoomChanged, this, &ImageViewportWidget::zoomChanged);
+    connect(&m_interaction, &CanvasInteraction::zoomChanged, this, [this] { emit zoomChanged(displayZoom()); });
     connect(&m_interaction, &CanvasInteraction::navigateRequested, this, &ImageViewportWidget::navigateRequested);
     connect(&m_interaction, &CanvasInteraction::annotationCompleted, this, &ImageViewportWidget::annotationCompleted);
     connect(&m_interaction, &CanvasInteraction::cropConfirmed, this, &ImageViewportWidget::cropConfirmed);
@@ -55,6 +57,20 @@ void ImageViewportWidget::activateGpuOnDemandIfAuto() {
     rebuildCanvas(true);
 }
 
+void ImageViewportWidget::setSharedCache(ImageCache* cache) {
+    m_cache = cache;
+    if (auto* cpu = qobject_cast<CpuImageCanvas*>(m_activeCanvas->widget())) {
+        cpu->setSharedCache(cache);
+    }
+}
+
+QImage ImageViewportWidget::adjustedImage(const QImage& source, const ColorAdjustments& adj) const {
+    const auto& st = m_interaction.state();
+    if (adj.isIdentity() || st.colorAdj != adj || st.image.cacheKey() != source.cacheKey()) return {};
+    if (auto* cpu = qobject_cast<CpuImageCanvas*>(m_activeCanvas->widget())) return cpu->adjustedImage();
+    return {};
+}
+
 void ImageViewportWidget::rebuildCanvas(bool useGpu) {
     bool hadFocus = false;
     if (m_activeCanvas) {
@@ -81,6 +97,7 @@ void ImageViewportWidget::rebuildCanvas(bool useGpu) {
         m_layout->setCurrentWidget(gpu);
     } else {
         auto* cpu = new CpuImageCanvas(&m_interaction, this);
+        cpu->setSharedCache(m_cache);
         connect(cpu, &CpuImageCanvas::imagePainted, this, &ImageViewportWidget::imagePainted);
         m_activeCanvas = cpu;
         m_layout->addWidget(cpu);
@@ -92,7 +109,6 @@ void ImageViewportWidget::rebuildCanvas(bool useGpu) {
     }
 
     m_activeCanvas->onImageUpdated();
-    m_activeCanvas->onColorAdjustmentsUpdated();
     emit renderBackendChanged(m_activeCanvas->backendName(), m_activeCanvas->isHardwareAccelerated());
 }
 
@@ -105,6 +121,11 @@ bool ImageViewportWidget::isUsingHardwareAcceleration() const {
 }
 
 void ImageViewportWidget::setImage(const QImage& image, bool resetView, bool refitIfSizeChanged) {
+    m_previewScale = 1.0;
+    assignImage(image, resetView, refitIfSizeChanged);
+}
+
+void ImageViewportWidget::assignImage(const QImage& image, bool resetView, bool refitIfSizeChanged) {
     const QSize prevSize = m_interaction.state().image.size();
     m_interaction.state().image = image;
     if (resetView) {
@@ -121,15 +142,33 @@ void ImageViewportWidget::setImage(const QImage& image, bool resetView, bool ref
     }
 }
 
-void ImageViewportWidget::upgradeImage(const QImage& image) {
+void ImageViewportWidget::showSource(const QImage& image, const QSize& originalSize, bool preserveView) {
     auto& state = m_interaction.state();
     m_interaction.stopZoomAnimation();
-    if (state.fitMode == FitMode::Custom && !state.image.isNull() && !image.isNull()) {
-        // Pan is measured in viewport pixels. Preserve the displayed width and anchor.
-        state.zoom *= double(state.image.width()) / image.width();
-        emit zoomChanged(state.zoom);
+    const double previousScale = m_previewScale;
+    m_previewScale = !image.isNull() && originalSize.width() > 0
+        ? double(originalSize.width()) / image.width() : 1.0;
+    if (!preserveView || state.fitMode == FitMode::FitToWindow || state.image.isNull() || image.isNull()) {
+        assignImage(image, true, false);
+        return;
     }
-    setImage(image, state.fitMode == FitMode::FitToWindow);
+    // Preserve physical zoom and the relative image point at the viewport
+    // centre. Only two scalar ratios are needed, no previous bitmap is retained.
+    const double ratio = m_previewScale / previousScale;
+    state.panOffset = QPointF(state.panOffset.x() * ratio * image.width() / state.image.width(),
+                              state.panOffset.y() * ratio * image.height() / state.image.height());
+    state.zoom *= ratio;
+    assignImage(image, false, false);
+    emit zoomChanged(displayZoom());
+}
+
+bool ImageViewportWidget::event(QEvent* event) {
+    const bool handled = QWidget::event(event);
+    if (event->type() == QEvent::DevicePixelRatioChange && !m_interaction.state().image.isNull()) {
+        if (currentFitMode() == FitMode::ActualPixels) setActualPixels();
+        else emit zoomChanged(displayZoom());
+    }
+    return handled;
 }
 
 void ImageViewportWidget::setPreviewRotation(double degrees) {
@@ -143,7 +182,7 @@ void ImageViewportWidget::setPreviewRotation(double degrees) {
 }
 
 void ImageViewportWidget::setColorAdjustments(const ColorAdjustments& adj) {
-    if (m_interaction.state().colorAdj.isIdentity() && adj.isIdentity()) return;
+    if (m_interaction.state().colorAdj == adj) return;
     m_interaction.state().colorAdj = adj;
     if (m_activeCanvas) {
         m_activeCanvas->onColorAdjustmentsUpdated();
@@ -192,7 +231,7 @@ void ImageViewportWidget::fitToWindow() {
 }
 
 void ImageViewportWidget::setActualPixels() {
-    m_interaction.setActualPixels();
+    m_interaction.setActualPixels(devicePixelRatioF(), m_previewScale);
 }
 
 void ImageViewportWidget::zoomIn() {
